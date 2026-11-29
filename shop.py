@@ -467,6 +467,16 @@ app.add_middleware(
 
 
 # ---------- Meta ----------
+from fastapi.responses import FileResponse   # already imported HTMLResponse nearby; add FileResponse
+
+FAVICON_PATH = Path(__file__).parent / "favicon.ico"
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    if FAVICON_PATH.exists():
+        return FileResponse(FAVICON_PATH)
+    raise HTTPException(404)
+
 @app.get("/health")
 def health(request: Request):
     started = getattr(request.app.state, "started_at", None)
@@ -884,6 +894,7 @@ INDEX_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
 <title>Shop Test Lab v3.4</title>
 <style>
   * { box-sizing: border-box; }
