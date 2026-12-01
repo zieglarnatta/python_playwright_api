@@ -22,6 +22,7 @@ Docs at http://localhost:8000/docs
 import os
 import sqlite3
 import uuid
+import warnings
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -41,7 +42,16 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.security import OAuth2PasswordBearer
-from fastapi_mcp import FastApiMCP
+
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message=r"The `__get_pydantic_core_schema__` method of the `BaseModel` class is deprecated\.",
+        category=DeprecationWarning,
+        module=r"pydantic\._internal\._generate_schema",
+    )
+    from fastapi_mcp import FastApiMCP
+
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field
 
@@ -952,7 +962,8 @@ def delete_order(
 
 # ================= MCP INTEGRATION =================
 mcp = FastApiMCP(app)
-mcp.mount()
+# Use mount_http() for the recommended Streamable HTTP transport
+mcp.mount_http(mount_path="/mcp")
 # ====================================================
 
 
