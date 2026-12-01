@@ -65,6 +65,11 @@ The requirements file includes the application, test, API-test, and browser
 automation packages. Upgrade `pip` separately as shown; it is the installer,
 not an application dependency.
 
+`requirements.txt` constrains the MCP SDK to version 1.x because the installed
+`fastapi-mcp` integration currently calls an SDK `Server` constructor using
+the 1.x positional-argument API. MCP SDK 2.x rejects that call during app
+startup.
+
 Install the Playwright browser binaries:
 
 ```
