@@ -1,0 +1,15 @@
+# Application dependencies
+fastapi
+fastapi-mcp
+uvicorn
+passlib[bcrypt]
+python-jose[cryptography]
+pydantic
+python-multipart
+
+# Test and browser automation dependencies
+playwright
+pytest
+pytest-playwright
+pytest-reporter-html1
+requests

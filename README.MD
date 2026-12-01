@@ -58,9 +58,12 @@ instead of automatic detection.
 # Install dependencies
 ```
 python3 -m pip install --upgrade pip
-python3 -m pip install fastapi fastapi-mcp uvicorn "passlib[bcrypt]" python-jose[cryptography] pydantic python-multipart
-python3 -m pip install playwright pytest pytest-playwright pytest-reporter-html1
+python3 -m pip install -r requirements.txt
 ```
+
+The requirements file includes the application, test, API-test, and browser
+automation packages. Upgrade `pip` separately as shown; it is the installer,
+not an application dependency.
 
 Install the Playwright browser binaries:
 
@@ -83,6 +86,21 @@ or to check in case of depreciated python code:
 ```
  python -W error::DeprecationWarning shop.py
 ```
+
+## Known fastapi-mcp / Pydantic deprecation
+
+With Pydantic 2.11 and later (observed here on 2.14.0), importing
+`fastapi_mcp` can emit a `PydanticDeprecatedSince211` warning while
+`fastapi_mcp.types.AuthConfig` is defined. It concerns Pydantic's deprecated
+`BaseModel.__get_pydantic_core_schema__` hook. `shop.py` filters only this
+specific warning during the `fastapi_mcp` import, so the strict command above
+can still report other deprecations as errors.
+
+This is a narrow warning workaround, not a fix to `fastapi-mcp` itself. It
+does not patch files under `.venv`, and the filter will stop matching if the
+warning's message or source changes. Prefer updating `fastapi-mcp` when a
+release resolves the compatibility issue rather than editing installed package
+files, which are overwritten on reinstall.
 
 # MCP integration
 
@@ -161,7 +179,6 @@ sqlite> SELECT * FROM order_items;
 
 
 ```
-python3 -m pip install pytest requests
 python3 -m pytest test_api -v
 ```
 
