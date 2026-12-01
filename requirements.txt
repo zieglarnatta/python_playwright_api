@@ -1,6 +1,7 @@
 # Application dependencies
 fastapi
 fastapi-mcp
+mcp>=1.12.0,<2
 uvicorn
 passlib[bcrypt]
 python-jose[cryptography]
