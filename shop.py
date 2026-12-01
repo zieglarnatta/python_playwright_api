@@ -1,10 +1,16 @@
 """
-shop.py — Shop Test Lab v3.4
+shop.py — Shop Test Lab v3.5
 
 Adds data-testid attributes throughout the frontend for automation testing.
 Every interactive element, container, and state indicator has a stable testid.
 
-Backend identical to v3.3.
+Changes vs 3.4:
+  - MCP integration via fastapi-mcp (exposes all routes as MCP tools at /mcp)
+  - Admin-only /api/admin/orders route for full-visibility debugging
+  - Portable INSERT ... RETURNING fallback for older SQLite
+  - init_db commits DDL before seeding (fixes silent rollback on Postgres)
+  - FileResponse imported at module top
+  - Guest cart + guest order support (orders carry guest_id)
 
 Run:
     rm -f shop.db         # only if you had a pre-v3 schema
@@ -33,17 +39,19 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.security import OAuth2PasswordBearer
+from fastapi_mcp import FastApiMCP
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field
 
 try:
     import psycopg2
-    from psycopg2.extras import DictCursor
+    from psycopg2.extras import DictCursor, DictRow
 except ImportError:
     psycopg2 = None
     DictCursor = None
+    DictRow = None
 
 # ----------------------------- CONFIG ---------------------------------------
 DB_PATH = Path(__file__).parent / "shop.db"
@@ -153,6 +161,14 @@ class DatabaseConnection:
     def _adapt_query(self, query):
         return query.replace("?", "%s") if self.is_postgres else query
 
+    def row_to_dict(self, row):
+        """Convert a row to dict, handling both sqlite3.Row and psycopg2 DictRow."""
+        if row is None:
+            return None
+        if self.is_postgres and DictRow is not None and isinstance(row, DictRow):
+            return dict(row)
+        return dict(row)
+
     def __getattr__(self, name):
         return getattr(self.connection, name)
 
@@ -246,10 +262,12 @@ def init_db():
             "INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY"
         )
     conn.executescript(schema)
+    conn.commit()   # <-- commit DDL before any ALTER, so Postgres doesn't roll it back
 
     if conn.is_postgres:
         conn.execute("ALTER TABLE orders ALTER COLUMN user_id DROP NOT NULL")
         conn.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS guest_id TEXT")
+        conn.commit()
     else:
         order_columns = {
             row["name"]: row for row in conn.execute("PRAGMA table_info(orders)")
@@ -385,7 +403,7 @@ def get_current_user(
     row = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     if not row:
         raise cred_exc
-    return dict(row)
+    return db.row_to_dict(row)
 
 
 def require_admin(user=Depends(get_current_user)):
@@ -409,7 +427,7 @@ def get_cart_owner(
                 "SELECT * FROM users WHERE id = ?", (int(payload.get("sub")),)
             ).fetchone()
             if row:
-                user = dict(row)
+                user = db.row_to_dict(row)
         except (JWTError, TypeError, ValueError):
             user = None
 
@@ -445,6 +463,27 @@ def order_owner_filter(owner) -> tuple[str, tuple]:
     return "guest_id = ?", (owner["guest_id"],)
 
 
+# Portable insert helper — RETURNING works on modern SQLite + Postgres,
+# falls back to lastrowid/lastval on older SQLite.
+def insert_returning_id(db: DatabaseConnection, query_with_returning: str,
+                        query_plain: str, params: tuple) -> int:
+    try:
+        cur = db.execute(query_with_returning, params)
+        row = cur.fetchone()
+        if row is None:
+            raise RuntimeError("INSERT returned no row")
+        # row[0] works for both sqlite3.Row and DictRow
+        return row[0]
+    except (sqlite3.OperationalError, Exception) as exc:
+        # Fallback path for older SQLite (< 3.35) that lacks RETURNING
+        if db.is_postgres:
+            raise
+        if "RETURNING" not in str(exc).upper() and "syntax error" not in str(exc).lower():
+            raise
+        db.execute(query_plain, params)
+        return db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+
 # ----------------------------- LIFESPAN -------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -456,7 +495,7 @@ async def lifespan(app: FastAPI):
 
 
 # ----------------------------- APP ------------------------------------------
-app = FastAPI(title="Shop Test Lab", version="3.4.0", lifespan=lifespan)
+app = FastAPI(title="Shop Test Lab", version="3.5.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -467,15 +506,15 @@ app.add_middleware(
 
 
 # ---------- Meta ----------
-from fastapi.responses import FileResponse   # already imported HTMLResponse nearby; add FileResponse
-
 FAVICON_PATH = Path(__file__).parent / "favicon.ico"
+
 
 @app.get("/favicon.ico", include_in_schema=False)
 def favicon():
     if FAVICON_PATH.exists():
         return FileResponse(FAVICON_PATH)
     raise HTTPException(404)
+
 
 @app.get("/health")
 def health(request: Request):
@@ -499,15 +538,17 @@ def register(body: RegisterIn, db: DatabaseConnection = Depends(get_db)):
     if len(body.username) < 3 or len(body.password) < 4:
         raise HTTPException(400, "Username >=3 chars, password >=4 chars")
     try:
-        cur = db.execute(
-            "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?) RETURNING id",
+        db.execute(
+            "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
             (body.username, hash_password(body.password), "customer", utcnow_iso()),
         )
-        user_id = cur.fetchone()[0]
         db.commit()
     except tuple(INTEGRITY_ERRORS):
         raise HTTPException(409, "Username already exists")
-    return {"id": user_id, "username": body.username, "role": "customer"}
+    row = db.execute(
+        "SELECT id FROM users WHERE username = ?", (body.username,)
+    ).fetchone()
+    return {"id": row[0], "username": body.username, "role": "customer"}
 
 
 @app.post("/api/login")
@@ -535,7 +576,7 @@ def me(user=Depends(get_current_user)):
 @app.get("/api/products")
 def list_products(db: DatabaseConnection = Depends(get_db)):
     rows = db.execute("SELECT * FROM products ORDER BY id").fetchall()
-    return [dict(r) for r in rows]
+    return [db.row_to_dict(r) for r in rows]
 
 
 @app.get("/api/products/{product_id}")
@@ -543,7 +584,7 @@ def get_product(product_id: int, db: DatabaseConnection = Depends(get_db)):
     row = db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Product not found")
-    return dict(row)
+    return db.row_to_dict(row)
 
 
 @app.post("/api/products", status_code=201)
@@ -553,16 +594,16 @@ def create_product(
     db: DatabaseConnection = Depends(get_db),
 ):
     now = utcnow_iso()
-    cur = db.execute(
-        "INSERT INTO products (name, description, price, stock, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+    db.execute(
+        "INSERT INTO products (name, description, price, stock, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
         (body.name, body.description, body.price, body.stock, now, now),
     )
-    product_id = cur.fetchone()[0]
     db.commit()
     row = db.execute(
-        "SELECT * FROM products WHERE id = ?", (product_id,)
+        "SELECT * FROM products WHERE name = ? AND created_at = ?",
+        (body.name, now),
     ).fetchone()
-    return dict(row)
+    return db.row_to_dict(row)
 
 
 @app.put("/api/products/{product_id}")
@@ -583,7 +624,7 @@ def replace_product(
     )
     db.commit()
     row = db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-    return dict(row)
+    return db.row_to_dict(row)
 
 
 @app.patch("/api/products/{product_id}")
@@ -611,7 +652,7 @@ def patch_product(
     db.execute(f"UPDATE products SET {sets} WHERE id = ?", values)
     db.commit()
     row = db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-    return dict(row)
+    return db.row_to_dict(row)
 
 
 @app.delete("/api/products/{product_id}", status_code=204)
@@ -676,7 +717,7 @@ def cart_view(
             WHERE c.{col} = ?""",
         params,
     ).fetchall()
-    items = [dict(r) for r in rows]
+    items = [db.row_to_dict(r) for r in rows]
     total = round(sum(i["price"] * i["quantity"] for i in items), 2)
     return {"items": items, "total": total}
 
@@ -830,8 +871,28 @@ def list_orders(owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(
             "SELECT product_id, product_name, price, quantity FROM order_items WHERE order_id = ?",
             (o["id"],),
         ).fetchall()
-        d = dict(o)
-        d["items"] = [dict(i) for i in items]
+        d = db.row_to_dict(o)
+        d["items"] = [db.row_to_dict(i) for i in items]
+        orders.append(d)
+    return orders
+
+
+# NEW: admin-only view of ALL orders, useful for MCP debugging
+@app.get("/api/admin/orders")
+def list_all_orders(
+    admin=Depends(require_admin), db: DatabaseConnection = Depends(get_db)
+):
+    rows = db.execute(
+        "SELECT * FROM orders ORDER BY created_at DESC"
+    ).fetchall()
+    orders = []
+    for o in rows:
+        items = db.execute(
+            "SELECT product_id, product_name, price, quantity FROM order_items WHERE order_id = ?",
+            (o["id"],),
+        ).fetchall()
+        d = db.row_to_dict(o)
+        d["items"] = [db.row_to_dict(i) for i in items]
         orders.append(d)
     return orders
 
@@ -853,8 +914,8 @@ def get_order(
         "SELECT product_id, product_name, price, quantity FROM order_items WHERE order_id = ?",
         (order_id,),
     ).fetchall()
-    d = dict(o)
-    d["items"] = [dict(i) for i in items]
+    d = db.row_to_dict(o)
+    d["items"] = [db.row_to_dict(i) for i in items]
     return d
 
 
@@ -889,13 +950,19 @@ def delete_order(
     return Response(status_code=204)
 
 
+# ================= MCP INTEGRATION =================
+mcp = FastApiMCP(app)
+mcp.mount()
+# ====================================================
+
+
 # ----------------------------- FRONTEND -------------------------------------
 INDEX_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-<title>Shop Test Lab v3.4</title>
+<title>Shop Test Lab v3.5</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #222; }
@@ -939,12 +1006,8 @@ INDEX_HTML = """<!DOCTYPE html>
 </head>
 <body data-testid="app-root">
 
-<!-- ================= HEADER ================= -->
 <header data-testid="app-header">
-  <h1 data-testid="app-title">🛒 Shop Test Lab v3.4</h1>
-
-  <!-- Session indicator: renders differently per role.
-       data-session-state carries the machine-readable state. -->
+  <h1 data-testid="app-title">🛒 Shop Test Lab v3.5</h1>
   <div class="user"
        id="userBox"
        data-testid="user-box"
@@ -953,12 +1016,9 @@ INDEX_HTML = """<!DOCTYPE html>
 
 <div class="container">
   <div class="grid">
-
-    <!-- ================= PRODUCTS PANEL ================= -->
     <div class="card" data-testid="products-card">
       <h2 id="productsHeading" data-testid="products-heading">Products</h2>
 
-      <!-- Admin-only: add product form -->
       <div id="adminPanel"
            class="admin-panel hidden"
            data-testid="admin-panel"
@@ -985,14 +1045,10 @@ INDEX_HTML = """<!DOCTYPE html>
         <div id="npMsg" data-testid="admin-create-msg"></div>
       </div>
 
-      <!-- Product list: each row gets product-row-<id> -->
       <div id="products" data-testid="product-list"></div>
     </div>
 
-    <!-- ================= RIGHT COLUMN ================= -->
     <div>
-
-      <!-- AUTH CARD -->
       <div class="card"
            id="authCard"
            data-testid="auth-card"
@@ -1026,7 +1082,6 @@ INDEX_HTML = """<!DOCTYPE html>
         <div id="authMsg" data-testid="auth-msg"></div>
       </div>
 
-      <!-- CART CARD (hidden for admins) -->
       <div class="card"
            id="cartCard"
            data-testid="cart-card"
@@ -1042,19 +1097,17 @@ INDEX_HTML = """<!DOCTYPE html>
         <div id="cartMsg" data-testid="cart-msg"></div>
       </div>
 
-      <!-- ORDERS CARD -->
       <div class="card hidden" id="ordersCard" data-testid="orders-card" data-visible="false">
         <h2>My Orders</h2>
         <div id="orders" data-testid="orders-list"></div>
       </div>
-
     </div>
   </div>
 </div>
 
 <script>
 let token = localStorage.getItem("token") || null;
-let user  = null;              // {id, username, role}
+let user  = null;
 let editingId = null;
 let authMode = "login";
 
@@ -1067,7 +1120,6 @@ function jsonHeaders() {
   return authHeaders({ "Content-Type": "application/json" });
 }
 
-// ---- Auth mode toggle ---------------------------------------------------
 function toggleAuthMode() {
   authMode = authMode === "login" ? "register" : "login";
   const isRegister = authMode === "register";
@@ -1079,7 +1131,6 @@ function toggleAuthMode() {
   btn.textContent = isRegister ? "← Back to Login" : "Register";
   btn.classList.toggle("secondary", !isRegister);
 
-  // testid reflects the mode
   document.getElementById("authCard").dataset.authMode = authMode;
 }
 
@@ -1100,7 +1151,6 @@ function setMsg(elId, text, ok = true) {
   el.innerHTML = `<div class="msg ${ok?'ok':'err'}" data-testid="${elId}-${ok?'ok':'err'}">${text}</div>`;
 }
 
-// ---- Session UI ---------------------------------------------------------
 function isAdmin()    { return user && user.role === "admin"; }
 function isLoggedIn() { return !!user; }
 
@@ -1108,7 +1158,7 @@ function renderUserBox() {
   const box = document.getElementById("userBox");
   if (user) {
     const badgeClass = user.role === "admin" ? "badge admin" : "badge";
-    box.dataset.sessionState = user.role;   // "admin" | "customer"
+    box.dataset.sessionState = user.role;
     box.innerHTML = `
       <span data-testid="session-username">${user.username}</span>
       <span class="${badgeClass}" data-testid="role-badge" data-role="${user.role}">${user.role}</span>
@@ -1146,7 +1196,6 @@ function applyRoleUI() {
     admin ? "Inventory (Admin)" : "Products";
 }
 
-// ---- Auth actions -------------------------------------------------------
 async function doRegister() {
   const u = regUser.value.trim(), p = regPass.value;
   const r = await fetch("/api/register", {
@@ -1202,7 +1251,6 @@ async function loadMe() {
   applyRoleUI();
 }
 
-// ---- Products -----------------------------------------------------------
 async function loadProducts() {
   const r = await fetch("/api/products");
   const items = await r.json();
@@ -1277,7 +1325,6 @@ function escapeHtml(s) {
 }
 function escapeAttr(s) { return escapeHtml(s); }
 
-// ---- Admin: create / edit / delete --------------------------------------
 function clearProductForm() {
   document.getElementById("npName").value = "";
   document.getElementById("npDesc").value = "";
@@ -1349,7 +1396,6 @@ async function deleteProduct(productId) {
   }
 }
 
-// ---- Cart ---------------------------------------------------------------
 async function addToCart(productId) {
   const r = await fetch("/api/cart/add", {
     method: "POST",
@@ -1435,7 +1481,6 @@ async function loadOrders() {
     : "<div class='muted' data-testid='orders-empty'>No orders yet</div>";
 }
 
-// ---- Init ---------------------------------------------------------------
 (async function init() {
   await loadMe();
   await loadProducts();

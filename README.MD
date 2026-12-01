@@ -58,7 +58,7 @@ instead of automatic detection.
 # Install dependencies
 ```
 python3 -m pip install --upgrade pip
-python3 -m pip install fastapi uvicorn "passlib[bcrypt]" python-jose[cryptography] pydantic python-multipart
+python3 -m pip install fastapi fastapi-mcp uvicorn "passlib[bcrypt]" python-jose[cryptography] pydantic python-multipart
 python3 -m pip install playwright pytest pytest-playwright pytest-reporter-html1
 ```
 
@@ -83,6 +83,32 @@ or to check in case of depreciated python code:
 ```
  python -W error::DeprecationWarning shop.py
 ```
+
+# MCP integration
+
+The app exposes its FastAPI routes as MCP tools through
+[fastapi-mcp](https://github.com/tadata-org/fastapi_mcp). Start the app with
+`python3 shop.py`, then connect an MCP client to:
+
+```
+http://localhost:8000/mcp
+```
+
+FastAPI's interactive API documentation remains available at
+http://localhost:8000/docs.
+
+The MCP integration includes the shop routes and the admin-only
+`GET /api/admin/orders` route. Protected routes require authentication in the
+MCP request. Use the seeded admin credentials to test admin tools:
+
+| Role | Username | Password |
+| --- | --- | --- |
+| Admin | `admin` | `admin1234` |
+| Customer | `customer` | `customer1234` |
+
+For MCP clients that support HTTP transport, configure the server URL above.
+When a tool requires a bearer token, obtain one from `POST /api/login` and use
+the resulting `access_token` in the MCP client's authorization headers.
 
 # Run pytest and generate an HTML1 report
 
@@ -135,8 +161,8 @@ sqlite> SELECT * FROM order_items;
 
 
 ```
-pip install pytest requests
-pytest test_api.py -v
+python3 -m pip install pytest requests
+python3 -m pytest test_api -v
 ```
 
 ## Ideas to Practice
