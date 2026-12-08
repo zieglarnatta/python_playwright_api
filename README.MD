@@ -92,6 +92,38 @@ or to check in case of depreciated python code:
  python -W error::DeprecationWarning shop.py
 ```
 
+## Dedicated shop pages
+
+After the app starts, these browser pages are available:
+
+| Page | URL | Purpose |
+| --- | --- | --- |
+| Shop | http://localhost:8000/ | Browse products and manage the current cart |
+| Login | http://localhost:8000/login | Sign in with a registered account |
+| Registration | http://localhost:8000/register | Create a customer account |
+| Profile | http://localhost:8000/profile | View and edit profile, address, and payment fields; authentication required |
+| Checkout | http://localhost:8000/checkout | Review the cart and place a guest or customer order |
+
+The registration page:
+
+- Requires a username of at least 3 characters and a password of at least 4 characters.
+- Performs a live username availability check while the username is entered.
+- Returns `409 Conflict` if the username is already in use.
+- Lets visitors enter personal and optional payment details.
+- Stores only the card brand, last four digits, and expiry; card numbers and CVV values are never stored.
+- Offers to log out an already signed-in visitor before creating a new account.
+- Automatically logs in a successful registration and opens the profile page.
+
+The profile page requires a valid bearer token. It allows authenticated users to
+edit their name, address, phone number, and payment details. Username and role
+are read-only. A new card number replaces the stored card metadata when
+submitted; leaving it blank keeps the existing card.
+
+The checkout page shows the current cart and supports both guest and customer
+checkout. Signed-in customers have their saved profile and card details used to
+prefill the shipping and payment fields. Guests can place orders without
+logging in and are identified by the guest cookie.
+
 ## Known fastapi-mcp / Pydantic deprecation
 
 With Pydantic 2.11 and later (observed here on 2.14.0), importing
@@ -157,9 +189,16 @@ python3 -m pytest --template=html1/index.html --report=report.html
 ## Manual Smoke Test
 1) Open http://localhost:8000
 
-2) Register a user → log in → add items → checkout
+2) Open http://localhost:8000/register to test live username availability,
+   duplicate username handling, and account creation.
 
-3) Inspect the database selected by the app. For Docker PostgreSQL:
+3) After registration or login, open http://localhost:8000/profile to verify
+   authentication guarding and profile/address/card updates.
+
+4) Add items on the shop page, open http://localhost:8000/checkout, and place
+   an order as either a guest or a signed-in customer.
+
+5) Inspect the database selected by the app. For Docker PostgreSQL:
 
 ```bash
 docker compose exec db psql -U shop -d shop
@@ -191,6 +230,15 @@ python3 -m pytest test_api -v
 * Auth: assert 401 on missing/expired/invalid token
 
 * Boundaries: quantity=0, negative stock, nonexistent product IDs
+
+* Registration: username minimum length, live availability, duplicate usernames,
+  password minimum length, and optional card details
+
+* Profile: unauthenticated access, saved address/payment fields, and replacement
+  or retention of card metadata
+
+* Checkout: guest and customer flows, profile-prefilled customer shipping,
+  empty carts, inventory deductions, and order confirmation
 
 * Race conditions: two concurrent checkouts on last stock item
 
@@ -231,6 +279,12 @@ CUST=$(curl -s -X POST $BASE/api/login -H 'Content-Type: application/json' \
 ```
 ADMIN=$(curl -s -X POST $BASE/api/login -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"admin1234"}' | python -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+```
+
+# --- Registration availability and profile ---
+```
+curl -i "$BASE/api/username-available?username=newcustomer"
+curl -i $BASE/api/profile -H "Authorization: Bearer $CUST"
 ```
 
 # --- POST create (admin) ---
@@ -412,8 +466,13 @@ creates its tables and seeds these demo accounts if they do not already exist:
 | Customer | `customer` | `customer1234` |
 
 These credentials are for local testing only. Customers can also register
-through the app or `/api/register`.
-Guests can add items and check out without logging in; inventory is deducted
+through http://localhost:8000/register or `POST /api/register`.
+
+The app also provides dedicated login, profile, and checkout pages at
+http://localhost:8000/login, http://localhost:8000/profile, and
+http://localhost:8000/checkout. The profile page requires authentication.
+Customer checkout prefills shipping and payment information from the profile;
+guests can add items and check out without logging in. Inventory is deducted
 when checkout succeeds, and guest orders remain available in the same browser
 through its guest cookie. To use another PostgreSQL server, set `DATABASE_URL`
 before launching; that explicit setting takes precedence over Docker
