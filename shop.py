@@ -1,28 +1,24 @@
 """
-shop.py — Shop Test Lab v3.5
+shop.py — Shop Test Lab v4.3
 
-Adds data-testid attributes throughout the frontend for automation testing.
-Every interactive element, container, and state indicator has a stable testid.
+New in v4.3:
+  - /register shows a modal if a signed-in user lands on it (Cancel vs Logout+Register)
+  - GET /api/username-available for live duplicate check
+  - Register page shows inline availability feedback before submit
+  - Duplicate registration returns 409 (already enforced by UNIQUE constraint)
 
-Changes vs 3.4:
-  - MCP integration via fastapi-mcp (exposes all routes as MCP tools at /mcp)
-  - Admin-only /api/admin/orders route for full-visibility debugging
-  - Portable INSERT ... RETURNING fallback for older SQLite
-  - init_db commits DDL before seeding (fixes silent rollback on Postgres)
-  - FileResponse imported at module top
-  - Guest cart + guest order support (orders carry guest_id)
-
-Run:
-    rm -f shop.db         # only if you had a pre-v3 schema
-    python shop.py
-Then open http://localhost:8000
-Docs at http://localhost:8000/docs
+Pages:
+  /            — Shop
+  /login       — Dedicated login
+  /register    — Registration (with modal for signed-in visitors)
+  /profile     — Editable profile (auth required)
+  /checkout    — Checkout (guest or customer)
 """
 
 import os
+import re
 import sqlite3
 import uuid
-import warnings
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,18 +38,14 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.security import OAuth2PasswordBearer
-
-with warnings.catch_warnings():
-    warnings.filterwarnings(
-        "ignore",
-        message=r"The `__get_pydantic_core_schema__` method of the `BaseModel` class is deprecated\.",
-        category=DeprecationWarning,
-        module=r"pydantic\._internal\._generate_schema",
-    )
-    from fastapi_mcp import FastApiMCP
-
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field
+
+try:
+    from fastapi_mcp import FastApiMCP
+    _MCP_AVAILABLE = True
+except Exception:
+    _MCP_AVAILABLE = False
 
 try:
     import psycopg2
@@ -66,16 +58,14 @@ except ImportError:
 # ----------------------------- CONFIG ---------------------------------------
 DB_PATH = Path(__file__).parent / "shop.db"
 DATABASE_URL = os.getenv("DATABASE_URL")
-DOCKER_DATABASE_URL = (
-    "postgresql://shop:shop_dev_password@localhost:5432/shop"
-)
+DOCKER_DATABASE_URL = "postgresql://shop:shop_dev_password@localhost:5432/shop"
 ACTIVE_DATABASE_URL: Optional[str] = None
 DATABASE_SELECTED = False
 SECRET_KEY = "test-secret-do-not-use-in-prod"
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 GUEST_COOKIE = "guest_id"
-GUEST_COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30 days
+GUEST_COOKIE_MAX_AGE = 60 * 60 * 24 * 30
 DEMO_CUSTOMER_USERNAME = "customer"
 DEMO_CUSTOMER_PASSWORD = "customer1234"
 
@@ -106,31 +96,21 @@ def select_database():
     global ACTIVE_DATABASE_URL, DATABASE_SELECTED
     if DATABASE_SELECTED:
         return
-
     DATABASE_SELECTED = True
     if DATABASE_URL:
         ACTIVE_DATABASE_URL = DATABASE_URL
         return
-
     if psycopg2 is None:
-        print(
-            "[database] psycopg2 is not installed; using SQLite. "
-            "Install psycopg2-binary to auto-detect Docker PostgreSQL."
-        )
+        print("[database] psycopg2 missing; using SQLite.")
         return
-
     try:
         probe = psycopg2.connect(DOCKER_DATABASE_URL, connect_timeout=2)
     except psycopg2.OperationalError as error:
-        print(
-            "[database] Docker PostgreSQL is unavailable "
-            f"({error}); using SQLite at {DB_PATH}."
-        )
+        print(f"[database] Docker Postgres unavailable ({error}); using SQLite.")
         return
-
     probe.close()
     ACTIVE_DATABASE_URL = DOCKER_DATABASE_URL
-    print("[database] Docker PostgreSQL detected; using its shop database.")
+    print("[database] Docker PostgreSQL detected.")
 
 
 class DatabaseConnection:
@@ -172,7 +152,6 @@ class DatabaseConnection:
         return query.replace("?", "%s") if self.is_postgres else query
 
     def row_to_dict(self, row):
-        """Convert a row to dict, handling both sqlite3.Row and psycopg2 DictRow."""
         if row is None:
             return None
         if self.is_postgres and DictRow is not None and isinstance(row, DictRow):
@@ -187,14 +166,8 @@ def connect_db():
     select_database()
     if ACTIVE_DATABASE_URL:
         if psycopg2 is None:
-            raise RuntimeError(
-                "DATABASE_URL is set, but psycopg2 is not installed. "
-                "Install it with: python3 -m pip install psycopg2-binary"
-            )
-        return DatabaseConnection(
-            psycopg2.connect(ACTIVE_DATABASE_URL), is_postgres=True
-        )
-
+            raise RuntimeError("DATABASE_URL set but psycopg2 missing.")
+        return DatabaseConnection(psycopg2.connect(ACTIVE_DATABASE_URL), is_postgres=True)
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
@@ -212,6 +185,23 @@ def get_db():
         yield conn
     finally:
         conn.close()
+
+
+PROFILE_COLUMNS = [
+    ("first_name", "TEXT"), ("last_name", "TEXT"),
+    ("address1", "TEXT"), ("address2", "TEXT"),
+    ("city", "TEXT"), ("state", "TEXT"),
+    ("country", "TEXT"), ("phone", "TEXT"),
+    ("card_last4", "TEXT"), ("card_expiry", "TEXT"), ("card_brand", "TEXT"),
+]
+
+ORDER_EXTRA_COLUMNS = [
+    ("ship_first_name", "TEXT"), ("ship_last_name", "TEXT"),
+    ("ship_address1", "TEXT"), ("ship_address2", "TEXT"),
+    ("ship_city", "TEXT"), ("ship_state", "TEXT"),
+    ("ship_country", "TEXT"), ("ship_phone", "TEXT"),
+    ("card_last4", "TEXT"), ("card_brand", "TEXT"), ("card_expiry", "TEXT"),
+]
 
 
 def init_db():
@@ -254,6 +244,10 @@ def init_db():
             total REAL NOT NULL,
             status TEXT NOT NULL,
             created_at TEXT NOT NULL,
+            ship_first_name TEXT, ship_last_name TEXT,
+            ship_address1 TEXT, ship_address2 TEXT,
+            ship_city TEXT, ship_state TEXT, ship_country TEXT, ship_phone TEXT,
+            card_last4 TEXT, card_brand TEXT, card_expiry TEXT,
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
@@ -268,43 +262,58 @@ def init_db():
         );
         """
     if ACTIVE_DATABASE_URL:
-        schema = schema.replace(
-            "INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY"
-        )
+        schema = schema.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
     conn.executescript(schema)
-    conn.commit()   # <-- commit DDL before any ALTER, so Postgres doesn't roll it back
+    conn.commit()
 
     if conn.is_postgres:
+        for col, coltype in PROFILE_COLUMNS:
+            conn.execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} {coltype}")
+        conn.commit()
         conn.execute("ALTER TABLE orders ALTER COLUMN user_id DROP NOT NULL")
-        conn.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS guest_id TEXT")
+        conn.commit()
+        for col, coltype in ORDER_EXTRA_COLUMNS:
+            conn.execute(f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {col} {coltype}")
         conn.commit()
     else:
-        order_columns = {
-            row["name"]: row for row in conn.execute("PRAGMA table_info(orders)")
+        user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        for col, coltype in PROFILE_COLUMNS:
+            if col not in user_cols:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {col} {coltype}")
+        order_cols = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+        for col, coltype in ORDER_EXTRA_COLUMNS:
+            if col not in order_cols:
+                conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {coltype}")
+        conn.commit()
+
+        order_meta = {
+            row["name"]: {"notnull": row["notnull"]}
+            for row in conn.execute("PRAGMA table_info(orders)")
         }
-        if order_columns["user_id"]["notnull"] or "guest_id" not in order_columns:
+        needs_migration = (
+            order_meta.get("user_id", {}).get("notnull", 0) == 1
+            or "guest_id" not in order_meta
+        )
+        if needs_migration:
             conn.execute("PRAGMA foreign_keys = OFF")
             try:
                 conn.execute("BEGIN")
                 conn.execute(
                     """CREATE TABLE orders_new (
-                        id TEXT PRIMARY KEY,
-                        user_id INTEGER,
-                        guest_id TEXT,
-                        total REAL NOT NULL,
-                        status TEXT NOT NULL,
+                        id TEXT PRIMARY KEY, user_id INTEGER, guest_id TEXT,
+                        total REAL NOT NULL, status TEXT NOT NULL,
                         created_at TEXT NOT NULL,
+                        ship_first_name TEXT, ship_last_name TEXT,
+                        ship_address1 TEXT, ship_address2 TEXT,
+                        ship_city TEXT, ship_state TEXT, ship_country TEXT, ship_phone TEXT,
+                        card_last4 TEXT, card_brand TEXT, card_expiry TEXT,
                         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                     )"""
                 )
-                guest_id_column = (
-                    "guest_id" if "guest_id" in order_columns else "NULL"
-                )
+                gcol = "guest_id" if "guest_id" in order_meta else "NULL"
                 conn.execute(
-                    f"""INSERT INTO orders_new
-                        (id, user_id, guest_id, total, status, created_at)
-                        SELECT id, user_id, {guest_id_column}, total, status, created_at
-                        FROM orders"""
+                    f"""INSERT INTO orders_new (id, user_id, guest_id, total, status, created_at)
+                        SELECT id, user_id, {gcol}, total, status, created_at FROM orders"""
                 )
                 conn.execute("DROP TABLE orders")
                 conn.execute("ALTER TABLE orders_new RENAME TO orders")
@@ -320,22 +329,13 @@ def init_db():
             "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
             ("admin", hash_password("admin1234"), "admin", utcnow_iso()),
         )
-
-    if (
-        conn.execute(
-            "SELECT id FROM users WHERE username = ?",
-            (DEMO_CUSTOMER_USERNAME,),
-        ).fetchone()
-        is None
-    ):
+    if conn.execute(
+        "SELECT id FROM users WHERE username = ?", (DEMO_CUSTOMER_USERNAME,)
+    ).fetchone() is None:
         conn.execute(
             "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
-            (
-                DEMO_CUSTOMER_USERNAME,
-                hash_password(DEMO_CUSTOMER_PASSWORD),
-                "customer",
-                utcnow_iso(),
-            ),
+            (DEMO_CUSTOMER_USERNAME, hash_password(DEMO_CUSTOMER_PASSWORD),
+             "customer", utcnow_iso()),
         )
 
     if conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
@@ -358,6 +358,31 @@ def init_db():
 class RegisterIn(BaseModel):
     username: str
     password: str
+    first_name: str = ""
+    last_name: str = ""
+    address1: str = ""
+    address2: str = ""
+    city: str = ""
+    state: str = ""
+    country: str = ""
+    phone: str = ""
+    card_number: Optional[str] = None
+    card_expiry: Optional[str] = None
+    card_cvv: Optional[str] = None
+
+
+class ProfileIn(BaseModel):
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    address1: Optional[str] = None
+    address2: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    country: Optional[str] = None
+    phone: Optional[str] = None
+    card_number: Optional[str] = None
+    card_expiry: Optional[str] = None
+    card_cvv: Optional[str] = None
 
 
 class LoginIn(BaseModel):
@@ -368,6 +393,20 @@ class LoginIn(BaseModel):
 class CartItemIn(BaseModel):
     product_id: int
     quantity: int = 1
+
+
+class CheckoutIn(BaseModel):
+    ship_first_name: str = ""
+    ship_last_name: str = ""
+    ship_address1: str = ""
+    ship_address2: str = ""
+    ship_city: str = ""
+    ship_state: str = ""
+    ship_country: str = ""
+    ship_phone: str = ""
+    card_number: Optional[str] = None
+    card_expiry: Optional[str] = None
+    card_cvv: Optional[str] = None
 
 
 class ProductReplaceIn(BaseModel):
@@ -384,13 +423,31 @@ class ProductPatchIn(BaseModel):
     stock: Optional[int] = Field(None, ge=0)
 
 
+# ----------------------------- CARD HELPERS ---------------------------------
+def detect_brand(card_number: str) -> str:
+    n = re.sub(r"\D", "", card_number or "")
+    if re.fullmatch(r"4\d{12}(\d{3})?", n): return "Visa"
+    if re.fullmatch(r"(5[1-5]\d{14}|2(2[2-9]\d{12}|[3-6]\d{13}|7[01]\d{12}|720\d{12}))", n): return "Mastercard"
+    if re.fullmatch(r"3[47]\d{13}", n): return "Amex"
+    if re.fullmatch(r"6(?:011|5\d{2})\d{12}", n): return "Discover"
+    return "Card"
+
+
+def card_metadata(card_number: Optional[str], card_expiry: Optional[str]):
+    if not card_number:
+        return None, None, None
+    digits = re.sub(r"\D", "", card_number)
+    if len(digits) < 12:
+        raise HTTPException(400, "Card number looks invalid")
+    return digits[-4:], card_expiry, detect_brand(card_number)
+
+
 # ----------------------------- AUTH HELPERS ---------------------------------
 def create_token(user_id: int, username: str, role: str) -> str:
     expire = utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     return jwt.encode(
         {"sub": str(user_id), "username": username, "role": role, "exp": expire},
-        SECRET_KEY,
-        algorithm=ALGORITHM,
+        SECRET_KEY, algorithm=ALGORITHM,
     )
 
 
@@ -433,9 +490,7 @@ def get_cart_owner(
     if token:
         try:
             payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-            row = db.execute(
-                "SELECT * FROM users WHERE id = ?", (int(payload.get("sub")),)
-            ).fetchone()
+            row = db.execute("SELECT * FROM users WHERE id = ?", (int(payload.get("sub")),)).fetchone()
             if row:
                 user = db.row_to_dict(row)
         except (JWTError, TypeError, ValueError):
@@ -447,11 +502,8 @@ def get_cart_owner(
     if not guest_id:
         guest_id = str(uuid.uuid4())
         response.set_cookie(
-            GUEST_COOKIE,
-            guest_id,
-            max_age=GUEST_COOKIE_MAX_AGE,
-            httponly=True,
-            samesite="lax",
+            GUEST_COOKIE, guest_id, max_age=GUEST_COOKIE_MAX_AGE,
+            httponly=True, samesite="lax",
         )
     return {"user_id": None, "guest_id": guest_id, "user": None}
 
@@ -465,33 +517,9 @@ def cart_owner_column(owner) -> tuple[str, tuple]:
 def order_owner_filter(owner) -> tuple[str, tuple]:
     if owner["user_id"] is not None:
         if owner["guest_id"]:
-            return "(user_id = ? OR guest_id = ?)", (
-                owner["user_id"],
-                owner["guest_id"],
-            )
+            return "(user_id = ? OR guest_id = ?)", (owner["user_id"], owner["guest_id"])
         return "user_id = ?", (owner["user_id"],)
     return "guest_id = ?", (owner["guest_id"],)
-
-
-# Portable insert helper — RETURNING works on modern SQLite + Postgres,
-# falls back to lastrowid/lastval on older SQLite.
-def insert_returning_id(db: DatabaseConnection, query_with_returning: str,
-                        query_plain: str, params: tuple) -> int:
-    try:
-        cur = db.execute(query_with_returning, params)
-        row = cur.fetchone()
-        if row is None:
-            raise RuntimeError("INSERT returned no row")
-        # row[0] works for both sqlite3.Row and DictRow
-        return row[0]
-    except (sqlite3.OperationalError, Exception) as exc:
-        # Fallback path for older SQLite (< 3.35) that lacks RETURNING
-        if db.is_postgres:
-            raise
-        if "RETURNING" not in str(exc).upper() and "syntax error" not in str(exc).lower():
-            raise
-        db.execute(query_plain, params)
-        return db.execute("SELECT last_insert_rowid()").fetchone()[0]
 
 
 # ----------------------------- LIFESPAN -------------------------------------
@@ -505,14 +533,8 @@ async def lifespan(app: FastAPI):
 
 
 # ----------------------------- APP ------------------------------------------
-app = FastAPI(title="Shop Test Lab", version="3.5.0", lifespan=lifespan)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app = FastAPI(title="Shop Test Lab", version="4.3.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 # ---------- Meta ----------
@@ -530,10 +552,7 @@ def favicon():
 def health(request: Request):
     started = getattr(request.app.state, "started_at", None)
     uptime = (utcnow() - started).total_seconds() if started else None
-    return {
-        "status": "ok",
-        "uptime_seconds": round(uptime, 2) if uptime is not None else None,
-    }
+    return {"status": "ok", "uptime_seconds": round(uptime, 2) if uptime is not None else None}
 
 
 @app.options("/api/products")
@@ -542,44 +561,134 @@ def options_products(response: Response):
     return {}
 
 
-# ---------- Auth ----------
+# ---------- Auth / Registration ----------
+@app.get("/api/username-available")
+def username_available(username: str, db: DatabaseConnection = Depends(get_db)):
+    """
+    Live pre-check for the register page. Returns {available: bool, reason: str|None}.
+    Never raises — a DB blip returns 503 so the caller can fall back to the
+    POST /api/register check (which is the authoritative one, backed by UNIQUE).
+    """
+    u = (username or "").strip()
+    if len(u) < 3:
+        return {"available": False, "reason": "Username must be at least 3 characters"}
+    try:
+        row = db.execute(
+            "SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (u,)
+        ).fetchone()
+    except Exception:
+        raise HTTPException(503, "Availability check temporarily unavailable")
+    return {"available": row is None, "reason": None if row is None else "Username already taken"}
+
+
 @app.post("/api/register", status_code=201)
 def register(body: RegisterIn, db: DatabaseConnection = Depends(get_db)):
-    if len(body.username) < 3 or len(body.password) < 4:
+    username = body.username.strip()
+    if len(username) < 3 or len(body.password) < 4:
         raise HTTPException(400, "Username >=3 chars, password >=4 chars")
+
+    # Case-insensitive duplicate guard (belt + suspenders on top of UNIQUE)
+    existing = db.execute(
+        "SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (username,)
+    ).fetchone()
+    if existing:
+        raise HTTPException(409, "Username already exists")
+
+    last4, expiry, brand = card_metadata(body.card_number, body.card_expiry)
     try:
         db.execute(
-            "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
-            (body.username, hash_password(body.password), "customer", utcnow_iso()),
+            """INSERT INTO users
+               (username, password_hash, role, created_at,
+                first_name, last_name, address1, address2, city, state, country, phone,
+                card_last4, card_expiry, card_brand)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                username, hash_password(body.password), "customer", utcnow_iso(),
+                body.first_name, body.last_name, body.address1, body.address2,
+                body.city, body.state, body.country, body.phone,
+                last4, expiry, brand,
+            ),
         )
         db.commit()
     except tuple(INTEGRITY_ERRORS):
         raise HTTPException(409, "Username already exists")
-    row = db.execute(
-        "SELECT id FROM users WHERE username = ?", (body.username,)
-    ).fetchone()
-    return {"id": row[0], "username": body.username, "role": "customer"}
+    row = db.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+    return {"id": row[0], "username": username, "role": "customer"}
 
 
 @app.post("/api/login")
 def login(body: LoginIn, db: DatabaseConnection = Depends(get_db)):
-    row = db.execute(
-        "SELECT * FROM users WHERE username = ?", (body.username,)
-    ).fetchone()
+    row = db.execute("SELECT * FROM users WHERE username = ?", (body.username,)).fetchone()
     if not row or not verify_password(body.password, row["password_hash"]):
         raise HTTPException(401, "Invalid credentials")
     token = create_token(row["id"], row["username"], row["role"])
     return {
-        "access_token": token,
-        "token_type": "bearer",
-        "user_id": row["id"],
-        "role": row["role"],
+        "access_token": token, "token_type": "bearer",
+        "user_id": row["id"], "role": row["role"],
     }
 
 
 @app.get("/api/me")
 def me(user=Depends(get_current_user)):
     return {"id": user["id"], "username": user["username"], "role": user["role"]}
+
+
+# ---------- Profile ----------
+def _profile_dict(db: DatabaseConnection, row) -> dict:
+    d = db.row_to_dict(row)
+    return {
+        "id": d["id"], "username": d["username"], "role": d["role"],
+        "first_name": d.get("first_name") or "",
+        "last_name": d.get("last_name") or "",
+        "address1": d.get("address1") or "",
+        "address2": d.get("address2") or "",
+        "city": d.get("city") or "",
+        "state": d.get("state") or "",
+        "country": d.get("country") or "",
+        "phone": d.get("phone") or "",
+        "card_last4": d.get("card_last4") or None,
+        "card_expiry": d.get("card_expiry") or None,
+        "card_brand": d.get("card_brand") or None,
+    }
+
+
+@app.get("/api/profile")
+def get_profile(user=Depends(get_current_user), db: DatabaseConnection = Depends(get_db)):
+    row = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    return _profile_dict(db, row)
+
+
+@app.put("/api/profile")
+def update_profile(
+    body: ProfileIn,
+    user=Depends(get_current_user),
+    db: DatabaseConnection = Depends(get_db),
+):
+    fields = body.model_dump(exclude_unset=True)
+    card_number = fields.pop("card_number", None)
+    fields.pop("card_cvv", None)
+    card_expiry = fields.get("card_expiry")
+
+    if card_number:
+        last4, expiry, brand = card_metadata(card_number, card_expiry)
+        fields["card_last4"] = last4
+        fields["card_expiry"] = expiry
+        fields["card_brand"] = brand
+
+    allowed = {
+        "first_name", "last_name", "address1", "address2", "city", "state",
+        "country", "phone", "card_last4", "card_expiry", "card_brand",
+    }
+    update = {k: v for k, v in fields.items() if k in allowed}
+    if not update:
+        raise HTTPException(400, "No updatable fields provided")
+
+    sets = ", ".join(f"{k} = ?" for k in update)
+    values = list(update.values()) + [user["id"]]
+    db.execute(f"UPDATE users SET {sets} WHERE id = ?", values)
+    db.commit()
+    row = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    return _profile_dict(db, row)
 
 
 # ---------- Products ----------
@@ -599,8 +708,7 @@ def get_product(product_id: int, db: DatabaseConnection = Depends(get_db)):
 
 @app.post("/api/products", status_code=201)
 def create_product(
-    body: ProductReplaceIn,
-    admin=Depends(require_admin),
+    body: ProductReplaceIn, admin=Depends(require_admin),
     db: DatabaseConnection = Depends(get_db),
 ):
     now = utcnow_iso()
@@ -618,63 +726,44 @@ def create_product(
 
 @app.put("/api/products/{product_id}")
 def replace_product(
-    product_id: int,
-    body: ProductReplaceIn,
-    admin=Depends(require_admin),
-    db: DatabaseConnection = Depends(get_db),
+    product_id: int, body: ProductReplaceIn,
+    admin=Depends(require_admin), db: DatabaseConnection = Depends(get_db),
 ):
-    exists = db.execute(
-        "SELECT id FROM products WHERE id = ?", (product_id,)
-    ).fetchone()
-    if not exists:
+    if not db.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone():
         raise HTTPException(404, "Product not found")
     db.execute(
         "UPDATE products SET name = ?, description = ?, price = ?, stock = ?, updated_at = ? WHERE id = ?",
         (body.name, body.description, body.price, body.stock, utcnow_iso(), product_id),
     )
     db.commit()
-    row = db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-    return db.row_to_dict(row)
+    return db.row_to_dict(db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone())
 
 
 @app.patch("/api/products/{product_id}")
 def patch_product(
-    product_id: int,
-    body: ProductPatchIn,
-    admin=Depends(require_admin),
-    db: DatabaseConnection = Depends(get_db),
+    product_id: int, body: ProductPatchIn,
+    admin=Depends(require_admin), db: DatabaseConnection = Depends(get_db),
 ):
-    row = db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-    if not row:
+    if not db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone():
         raise HTTPException(404, "Product not found")
-
     data = body.model_dump(exclude_unset=True)
-    if not data:
-        raise HTTPException(400, "No fields to update")
-
     allowed = {"name", "description", "price", "stock"}
     fields = [k for k in data if k in allowed]
     if not fields:
         raise HTTPException(400, "No updatable fields provided")
-
     sets = ", ".join(f"{f} = ?" for f in fields) + ", updated_at = ?"
     values = [data[f] for f in fields] + [utcnow_iso(), product_id]
     db.execute(f"UPDATE products SET {sets} WHERE id = ?", values)
     db.commit()
-    row = db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-    return db.row_to_dict(row)
+    return db.row_to_dict(db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone())
 
 
 @app.delete("/api/products/{product_id}", status_code=204)
 def delete_product(
-    product_id: int,
-    admin=Depends(require_admin),
+    product_id: int, admin=Depends(require_admin),
     db: DatabaseConnection = Depends(get_db),
 ):
-    exists = db.execute(
-        "SELECT id FROM products WHERE id = ?", (product_id,)
-    ).fetchone()
-    if not exists:
+    if not db.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone():
         raise HTTPException(404, "Product not found")
     db.execute("DELETE FROM products WHERE id = ?", (product_id,))
     db.commit()
@@ -684,20 +773,16 @@ def delete_product(
 # ---------- Cart ----------
 @app.post("/api/cart/add")
 def cart_add(
-    body: CartItemIn,
-    owner=Depends(get_cart_owner),
+    body: CartItemIn, owner=Depends(get_cart_owner),
     db: DatabaseConnection = Depends(get_db),
 ):
     if body.quantity < 1:
         raise HTTPException(400, "quantity must be >= 1")
-    prod = db.execute(
-        "SELECT * FROM products WHERE id = ?", (body.product_id,)
-    ).fetchone()
+    prod = db.execute("SELECT * FROM products WHERE id = ?", (body.product_id,)).fetchone()
     if not prod:
         raise HTTPException(404, "Product not found")
     if prod["stock"] < body.quantity:
         raise HTTPException(400, f"Only {prod['stock']} in stock")
-
     if owner["user_id"] is not None:
         db.execute(
             """INSERT INTO carts (user_id, product_id, quantity) VALUES (?, ?, ?)
@@ -717,15 +802,12 @@ def cart_add(
 
 
 @app.get("/api/cart")
-def cart_view(
-    owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get_db)
-):
+def cart_view(owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get_db)):
     col, params = cart_owner_column(owner)
     rows = db.execute(
         f"""SELECT c.product_id, p.name, p.price, c.quantity
             FROM carts c JOIN products p ON p.id = c.product_id
-            WHERE c.{col} = ?""",
-        params,
+            WHERE c.{col} = ?""", params,
     ).fetchall()
     items = [db.row_to_dict(r) for r in rows]
     total = round(sum(i["price"] * i["quantity"] for i in items), 2)
@@ -734,10 +816,8 @@ def cart_view(
 
 @app.put("/api/cart/item/{product_id}")
 def cart_set_quantity(
-    product_id: int,
-    body: CartItemIn,
-    owner=Depends(get_cart_owner),
-    db: DatabaseConnection = Depends(get_db),
+    product_id: int, body: CartItemIn,
+    owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get_db),
 ):
     if body.quantity < 1:
         raise HTTPException(400, "quantity must be >= 1")
@@ -746,7 +826,6 @@ def cart_set_quantity(
         raise HTTPException(404, "Product not found")
     if prod["stock"] < body.quantity:
         raise HTTPException(400, f"Only {prod['stock']} in stock")
-
     col, params = cart_owner_column(owner)
     cur = db.execute(
         f"UPDATE carts SET quantity = ? WHERE {col} = ? AND product_id = ?",
@@ -760,15 +839,11 @@ def cart_set_quantity(
 
 @app.delete("/api/cart/item/{product_id}", status_code=204)
 def cart_delete_item(
-    product_id: int,
-    owner=Depends(get_cart_owner),
+    product_id: int, owner=Depends(get_cart_owner),
     db: DatabaseConnection = Depends(get_db),
 ):
     col, params = cart_owner_column(owner)
-    cur = db.execute(
-        f"DELETE FROM carts WHERE {col} = ? AND product_id = ?",
-        (*params, product_id),
-    )
+    cur = db.execute(f"DELETE FROM carts WHERE {col} = ? AND product_id = ?", (*params, product_id))
     db.commit()
     if cur.rowcount == 0:
         raise HTTPException(404, "Item not in cart")
@@ -776,9 +851,7 @@ def cart_delete_item(
 
 
 @app.delete("/api/cart", status_code=204)
-def cart_clear(
-    owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get_db)
-):
+def cart_clear(owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get_db)):
     col, params = cart_owner_column(owner)
     db.execute(f"DELETE FROM carts WHERE {col} = ?", params)
     db.commit()
@@ -793,9 +866,7 @@ def cart_merge(
 ):
     if not guest_id:
         return {"merged": 0}
-    rows = db.execute(
-        "SELECT product_id, quantity FROM carts WHERE guest_id = ?", (guest_id,)
-    ).fetchall()
+    rows = db.execute("SELECT product_id, quantity FROM carts WHERE guest_id = ?", (guest_id,)).fetchall()
     for r in rows:
         db.execute(
             """INSERT INTO carts (user_id, product_id, quantity) VALUES (?, ?, ?)
@@ -809,20 +880,17 @@ def cart_merge(
 
 
 # ---------- Checkout ----------
-@app.post("/api/checkout")
-def checkout(owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get_db)):
+def _do_checkout(owner, ship: CheckoutIn, db: DatabaseConnection):
     col, params = cart_owner_column(owner)
     try:
         db.execute("BEGIN")
         items = db.execute(
             f"""SELECT c.product_id, p.name, p.price, p.stock, c.quantity
                 FROM carts c JOIN products p ON p.id = c.product_id
-                WHERE c.{col} = ?""",
-            params,
+                WHERE c.{col} = ?""", params,
         ).fetchall()
         if not items:
             raise HTTPException(400, "Cart is empty")
-
         for it in items:
             if it["stock"] < it["quantity"]:
                 raise HTTPException(400, f"Insufficient stock for {it['name']}")
@@ -830,17 +898,26 @@ def checkout(owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get
         total = round(sum(it["price"] * it["quantity"] for it in items), 2)
         order_id = str(uuid.uuid4())
         now = utcnow_iso()
+
+        last4, expiry, brand = (None, None, None)
+        if ship.card_number:
+            last4, expiry, brand = card_metadata(ship.card_number, ship.card_expiry)
+
         db.execute(
             """INSERT INTO orders
-               (id, user_id, guest_id, total, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+               (id, user_id, guest_id, total, status, created_at,
+                ship_first_name, ship_last_name, ship_address1, ship_address2,
+                ship_city, ship_state, ship_country, ship_phone,
+                card_last4, card_brand, card_expiry)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                order_id,
-                owner["user_id"],
+                order_id, owner["user_id"],
                 owner["guest_id"] if owner["user_id"] is None else None,
-                total,
-                "PAID",
-                now,
+                total, "PAID", now,
+                ship.ship_first_name, ship.ship_last_name,
+                ship.ship_address1, ship.ship_address2,
+                ship.ship_city, ship.ship_state, ship.ship_country, ship.ship_phone,
+                last4, brand, expiry,
             ),
         )
         for it in items:
@@ -849,14 +926,14 @@ def checkout(owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get
                 (order_id, it["product_id"], it["name"], it["price"], it["quantity"]),
             )
             updated = db.execute(
-                """UPDATE products SET stock = stock - ?
-                   WHERE id = ? AND stock >= ?""",
+                "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
                 (it["quantity"], it["product_id"], it["quantity"]),
             )
             if updated.rowcount != 1:
                 raise HTTPException(400, f"Insufficient stock for {it['name']}")
         db.execute(f"DELETE FROM carts WHERE {col} = ?", params)
         db.commit()
+        return {"order_id": order_id, "total": total, "status": "PAID"}
     except HTTPException:
         db.rollback()
         raise
@@ -864,17 +941,38 @@ def checkout(owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get
         db.rollback()
         raise HTTPException(500, "Checkout failed")
 
-    return {"order_id": order_id, "total": total, "status": "PAID"}
+
+@app.post("/api/checkout")
+def checkout(
+    body: Optional[CheckoutIn] = None,
+    owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get_db),
+):
+    return _do_checkout(owner, body or CheckoutIn(), db)
+
+
+@app.post("/api/checkout/guest")
+def checkout_guest(
+    body: CheckoutIn, owner=Depends(get_cart_owner),
+    db: DatabaseConnection = Depends(get_db),
+):
+    return _do_checkout(owner, body, db)
+
+
+@app.post("/api/checkout/customer")
+def checkout_customer(
+    body: CheckoutIn, user=Depends(get_current_user),
+    guest_id: Optional[str] = Cookie(None),
+    db: DatabaseConnection = Depends(get_db),
+):
+    owner = {"user_id": user["id"], "guest_id": guest_id, "user": user}
+    return _do_checkout(owner, body, db)
 
 
 # ---------- Orders ----------
 @app.get("/api/orders")
 def list_orders(owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(get_db)):
     owner_filter, params = order_owner_filter(owner)
-    rows = db.execute(
-        f"SELECT * FROM orders WHERE {owner_filter} ORDER BY created_at DESC",
-        params,
-    ).fetchall()
+    rows = db.execute(f"SELECT * FROM orders WHERE {owner_filter} ORDER BY created_at DESC", params).fetchall()
     orders = []
     for o in rows:
         items = db.execute(
@@ -887,14 +985,9 @@ def list_orders(owner=Depends(get_cart_owner), db: DatabaseConnection = Depends(
     return orders
 
 
-# NEW: admin-only view of ALL orders, useful for MCP debugging
 @app.get("/api/admin/orders")
-def list_all_orders(
-    admin=Depends(require_admin), db: DatabaseConnection = Depends(get_db)
-):
-    rows = db.execute(
-        "SELECT * FROM orders ORDER BY created_at DESC"
-    ).fetchall()
+def list_all_orders(admin=Depends(require_admin), db: DatabaseConnection = Depends(get_db)):
+    rows = db.execute("SELECT * FROM orders ORDER BY created_at DESC").fetchall()
     orders = []
     for o in rows:
         items = db.execute(
@@ -909,8 +1002,7 @@ def list_all_orders(
 
 @app.get("/api/orders/{order_id}")
 def get_order(
-    order_id: str,
-    owner=Depends(get_cart_owner),
+    order_id: str, owner=Depends(get_cart_owner),
     db: DatabaseConnection = Depends(get_db),
 ):
     o = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
@@ -931,8 +1023,7 @@ def get_order(
 
 @app.delete("/api/orders/{order_id}", status_code=204)
 def delete_order(
-    order_id: str,
-    owner=Depends(get_cart_owner),
+    order_id: str, owner=Depends(get_cart_owner),
     db: DatabaseConnection = Depends(get_db),
 ):
     o = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
@@ -944,14 +1035,9 @@ def delete_order(
         raise HTTPException(404, "Order not found")
     try:
         db.execute("BEGIN")
-        items = db.execute(
-            "SELECT product_id, quantity FROM order_items WHERE order_id = ?", (order_id,)
-        ).fetchall()
+        items = db.execute("SELECT product_id, quantity FROM order_items WHERE order_id = ?", (order_id,)).fetchall()
         for it in items:
-            db.execute(
-                "UPDATE products SET stock = stock + ? WHERE id = ?",
-                (it["quantity"], it["product_id"]),
-            )
+            db.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (it["quantity"], it["product_id"]))
         db.execute("DELETE FROM orders WHERE id = ?", (order_id,))
         db.commit()
     except Exception:
@@ -960,206 +1046,117 @@ def delete_order(
     return Response(status_code=204)
 
 
-# ================= MCP INTEGRATION =================
-mcp = FastApiMCP(app)
-# Use mount_http() for the recommended Streamable HTTP transport
-mcp.mount_http(mount_path="/mcp")
-# ====================================================
+# ---------- MCP (optional) ----------
+if _MCP_AVAILABLE:
+    mcp = FastApiMCP(app)
+    mcp.mount()
 
 
-# ----------------------------- FRONTEND -------------------------------------
-INDEX_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<link rel="icon" type="image/x-icon" href="/favicon.ico" />
-<title>Shop Test Lab v3.5</title>
-<style>
+# ============================================================================
+# FRONTEND
+# ============================================================================
+
+SHARED_CSS = """
   * { box-sizing: border-box; }
   body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #222; }
-  header { background: #1f2937; color: white; padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; }
+  header { background: #1f2937; color: white; padding: 12px 24px;
+           display: flex; justify-content: space-between; align-items: center; }
   header h1 { margin: 0; font-size: 20px; }
   header .user { font-size: 14px; display: flex; align-items: center; gap: 10px; }
-  .badge { background: #2563eb; padding: 2px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; }
+  .badge { background: #2563eb; padding: 2px 8px; border-radius: 10px;
+           font-size: 12px; font-weight: 600; }
   .badge.admin { background: #dc2626; }
   .badge.guest { background: #6b7280; }
+  .nav-btn { background: #2563eb; color: white; border: none; padding: 6px 14px;
+             border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px;
+             text-decoration: none; display: inline-block; }
+  .nav-btn:hover { background: #1d4ed8; }
+  .nav-btn.secondary { background: transparent; border: 1px solid #6b7280; }
+  .nav-btn.secondary:hover { background: #374151; }
   .container { max-width: 1080px; margin: 24px auto; padding: 0 16px; }
-  .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 20px; }
-  .card { background: white; border-radius: 8px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 20px; }
-  .product { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid #eee; gap: 12px; }
-  .product:last-child { border-bottom: none; }
-  .actions { display: flex; gap: 6px; flex-shrink: 0; }
-  button { background: #2563eb; color: white; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; }
+  .card { background: white; border-radius: 8px; padding: 16px;
+          box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 20px; }
+  button { background: #2563eb; color: white; border: none; padding: 8px 14px;
+           border-radius: 6px; cursor: pointer; font-weight: 600; }
   button:hover { background: #1d4ed8; }
   button.secondary { background: #6b7280; }
   button.secondary:hover { background: #4b5563; }
   button.danger { background: #dc2626; }
   button.danger:hover { background: #b91c1c; }
   button.small { padding: 4px 10px; font-size: 13px; }
-  input, textarea { padding: 8px 10px; border: 1px solid #ccc; border-radius: 6px; width: 100%; margin-bottom: 8px; font-family: inherit; }
+  input, textarea, select { padding: 8px 10px; border: 1px solid #ccc;
+           border-radius: 6px; width: 100%; margin-bottom: 8px; font-family: inherit; }
   textarea { resize: vertical; min-height: 48px; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .cart-item { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px dashed #ddd; font-size: 14px; }
-  .cart-total { font-weight: bold; margin-top: 10px; text-align: right; }
-  .auth-tabs { display: flex; gap: 8px; margin-bottom: 12px; }
-  .auth-tabs button { flex: 1; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
   .hidden { display: none !important; }
   .msg { padding: 8px; border-radius: 6px; margin-top: 8px; font-size: 14px; }
   .msg.ok { background: #d1fae5; color: #065f46; }
   .msg.err { background: #fee2e2; color: #991b1b; }
   .muted { color: #6b7280; font-size: 13px; }
-  .admin-panel { background: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; padding: 12px; margin-bottom: 16px; }
-  .admin-panel h3 { margin: 0 0 10px 0; color: #9a3412; font-size: 15px; }
-  .editing { background: #fefce8; border-left: 3px solid #eab308; padding-left: 8px; }
-  .inline-edit { display: grid; grid-template-columns: 2fr 3fr 1fr 1fr auto auto; gap: 6px; align-items: center; width: 100%; }
-  .inline-edit input { margin: 0; padding: 4px 8px; }
-</style>
-</head>
-<body data-testid="app-root">
+  footer { background: #1f2937; color: #e5e7eb; text-align: center;
+           padding: 16px; margin-top: 40px; font-size: 13px; }
+  footer a { color: #93c5fd; text-decoration: none; margin: 0 10px; }
+  footer a:hover { text-decoration: underline; }
+  .cart-item { display: flex; justify-content: space-between; padding: 8px 0;
+               border-bottom: 1px dashed #ddd; font-size: 14px; }
+  .cart-total { font-weight: bold; margin-top: 10px; text-align: right; }
 
-<header data-testid="app-header">
-  <h1 data-testid="app-title">🛒 Shop Test Lab v3.5</h1>
-  <div class="user"
-       id="userBox"
-       data-testid="user-box"
-       data-session-state="guest"></div>
-</header>
+  /* Modal */
+  .modal-overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.5);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 1000; padding: 16px;
+  }
+  .modal-box {
+    background: white; border-radius: 10px; max-width: 460px; width: 100%;
+    padding: 24px; box-shadow: 0 10px 30px rgba(0,0,0,.3);
+  }
+  .modal-box h2 { margin: 0 0 12px 0; font-size: 18px; }
+  .modal-box p  { margin: 0 0 16px 0; line-height: 1.5; color: #374151; }
+  .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+"""
 
-<div class="container">
-  <div class="grid">
-    <div class="card" data-testid="products-card">
-      <h2 id="productsHeading" data-testid="products-heading">Products</h2>
 
-      <div id="adminPanel"
-           class="admin-panel hidden"
-           data-testid="admin-panel"
-           data-visible="false">
-        <h3>➕ Add New Product (Admin)</h3>
-        <input id="npName"
-               data-testid="admin-new-product-name"
-               placeholder="Product name (required)" />
-        <textarea id="npDesc"
-                  data-testid="admin-new-product-description"
-                  placeholder="Description (optional)"></textarea>
-        <div class="row">
-          <input id="npPrice"
-                 data-testid="admin-new-product-price"
-                 type="number" step="0.01" min="0.01"
-                 placeholder="Price (e.g. 19.99)" />
-          <input id="npStock"
-                 data-testid="admin-new-product-stock"
-                 type="number" min="0" step="1"
-                 placeholder="Stock quantity" />
-        </div>
-        <button data-testid="admin-create-product-btn" onclick="createProduct()">Create Product</button>
-        <button data-testid="admin-clear-product-form-btn" class="secondary" onclick="clearProductForm()">Clear</button>
-        <div id="npMsg" data-testid="admin-create-msg"></div>
-      </div>
+def footer_html(is_logged_in: bool) -> str:
+    profile_link = (
+        '<a href="/profile" data-testid="footer-profile">Profile</a>'
+        if is_logged_in else ""
+    )
+    return f"""
+    <footer data-testid="app-footer">
+      <a href="/" data-testid="footer-home">Home</a>
+      <a href="/register" data-testid="footer-register">Register</a>
+      <a href="/checkout" data-testid="footer-checkout">Checkout</a>
+      {profile_link}
+    </footer>
+    """
 
-      <div id="products" data-testid="product-list"></div>
-    </div>
 
-    <div>
-      <div class="card"
-           id="authCard"
-           data-testid="auth-card"
-           data-auth-mode="login">
-        <div id="guestHint"
-             class="muted"
-             data-testid="guest-hint"
-             style="margin-bottom:10px;">
-          Browsing as guest. Your cart and orders are saved to this browser.
-        </div>
-
-        <div class="auth-tabs" id="authTabs" data-testid="auth-tabs">
-          <button data-testid="toggle-register-btn"
-                  onclick="toggleAuthMode()"
-                  id="tabRegister"
-                  class="secondary">Register</button>
-        </div>
-
-        <div id="loginForm" data-testid="login-form">
-          <input id="loginUser" data-testid="login-username" placeholder="username" />
-          <input id="loginPass" data-testid="login-password" type="password" placeholder="password" />
-          <button data-testid="login-submit-btn" onclick="doLogin()" style="width:100%;">Login</button>
-        </div>
-
-        <div id="registerForm" class="hidden" data-testid="register-form">
-          <input id="regUser" data-testid="register-username" placeholder="username" />
-          <input id="regPass" data-testid="register-password" type="password" placeholder="password" />
-          <button data-testid="register-submit-btn" onclick="doRegister()" style="width:100%;">Create Account</button>
-        </div>
-
-        <div id="authMsg" data-testid="auth-msg"></div>
-      </div>
-
-      <div class="card"
-           id="cartCard"
-           data-testid="cart-card"
-           data-visible="true">
-        <h2>Cart</h2>
-        <div id="cartItems" data-testid="cart-items"></div>
-        <div class="cart-total" id="cartTotal" data-testid="cart-total">Total: $0.00</div>
-        <button id="checkoutBtn"
-                data-testid="checkout-btn"
-                data-enabled="false"
-                style="margin-top:10px; width:100%;"
-                onclick="checkout()">Checkout</button>
-        <div id="cartMsg" data-testid="cart-msg"></div>
-      </div>
-
-      <div class="card hidden" id="ordersCard" data-testid="orders-card" data-visible="false">
-        <h2>My Orders</h2>
-        <div id="orders" data-testid="orders-list"></div>
-      </div>
-    </div>
+USER_BOX_HTML = """
+  <div class="user" id="userBox" data-testid="user-box" data-session-state="guest">
+    <span class="badge guest" data-testid="role-badge" data-role="guest">guest</span>
+    <a href="/login" class="nav-btn" data-testid="header-login-btn">Login</a>
+    <a href="/register" class="nav-btn secondary" data-testid="header-register-btn">Register</a>
   </div>
-</div>
+"""
 
-<script>
+
+SHARED_JS = """
+const API = "";
 let token = localStorage.getItem("token") || null;
 let user  = null;
-let editingId = null;
-let authMode = "login";
 
 function authHeaders(extra = {}) {
   const h = { ...extra };
   if (token) h["Authorization"] = "Bearer " + token;
   return h;
 }
-function jsonHeaders() {
-  return authHeaders({ "Content-Type": "application/json" });
-}
-
-function toggleAuthMode() {
-  authMode = authMode === "login" ? "register" : "login";
-  const isRegister = authMode === "register";
-
-  document.getElementById("loginForm").classList.toggle("hidden", isRegister);
-  document.getElementById("registerForm").classList.toggle("hidden", !isRegister);
-
-  const btn = document.getElementById("tabRegister");
-  btn.textContent = isRegister ? "← Back to Login" : "Register";
-  btn.classList.toggle("secondary", !isRegister);
-
-  document.getElementById("authCard").dataset.authMode = authMode;
-}
-
-function resetAuthMode() {
-  authMode = "login";
-  document.getElementById("loginForm").classList.remove("hidden");
-  document.getElementById("registerForm").classList.add("hidden");
-  const btn = document.getElementById("tabRegister");
-  if (btn) {
-    btn.textContent = "Register";
-    btn.classList.add("secondary");
-  }
-  document.getElementById("authCard").dataset.authMode = "login";
-}
+function jsonHeaders() { return authHeaders({ "Content-Type": "application/json" }); }
 
 function setMsg(elId, text, ok = true) {
-  const el = document.getElementById(elId);
-  el.innerHTML = `<div class="msg ${ok?'ok':'err'}" data-testid="${elId}-${ok?'ok':'err'}">${text}</div>`;
+  document.getElementById(elId).innerHTML =
+    `<div class="msg ${ok?'ok':'err'}" data-testid="${elId}-${ok?'ok':'err'}">${text}</div>`;
 }
 
 function isAdmin()    { return user && user.role === "admin"; }
@@ -1167,336 +1164,163 @@ function isLoggedIn() { return !!user; }
 
 function renderUserBox() {
   const box = document.getElementById("userBox");
+  if (!box) return;
   if (user) {
-    const badgeClass = user.role === "admin" ? "badge admin" : "badge";
+    const cls = user.role === "admin" ? "badge admin" : "badge";
     box.dataset.sessionState = user.role;
     box.innerHTML = `
       <span data-testid="session-username">${user.username}</span>
-      <span class="${badgeClass}" data-testid="role-badge" data-role="${user.role}">${user.role}</span>
-      <button class="secondary"
-              data-testid="logout-btn"
-              onclick="logout()">Logout</button>
+      <span class="${cls}" data-testid="role-badge" data-role="${user.role}">${user.role}</span>
+      <button class="secondary" data-testid="logout-btn" onclick="logout()">Logout</button>
     `;
   } else {
     box.dataset.sessionState = "guest";
-    box.innerHTML = `<span class="badge guest" data-testid="role-badge" data-role="guest">guest</span>`;
+    box.innerHTML = `
+      <span class="badge guest" data-testid="role-badge" data-role="guest">guest</span>
+      <a href="/login" class="nav-btn" data-testid="header-login-btn">Login</a>
+      <a href="/register" class="nav-btn secondary" data-testid="header-register-btn">Register</a>
+    `;
   }
-}
-
-function applyRoleUI() {
-  const loggedIn = isLoggedIn();
-  const admin = isAdmin();
-
-  resetAuthMode();
-
-  document.getElementById("authTabs").classList.toggle("hidden", loggedIn);
-  document.getElementById("loginForm").classList.toggle("hidden", loggedIn);
-  document.getElementById("registerForm").classList.add("hidden");
-  document.getElementById("guestHint").classList.toggle("hidden", loggedIn);
-
-  document.getElementById("ordersCard").classList.toggle("hidden", admin);
-  document.getElementById("ordersCard").dataset.visible = String(!admin);
-
-  document.getElementById("cartCard").classList.toggle("hidden", admin);
-  document.getElementById("cartCard").dataset.visible = String(!admin);
-
-  document.getElementById("adminPanel").classList.toggle("hidden", !admin);
-  document.getElementById("adminPanel").dataset.visible = String(admin);
-
-  document.getElementById("productsHeading").textContent =
-    admin ? "Inventory (Admin)" : "Products";
-}
-
-async function doRegister() {
-  const u = regUser.value.trim(), p = regPass.value;
-  const r = await fetch("/api/register", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username: u, password: p })
-  });
-  const j = await r.json();
-  setMsg("authMsg", r.ok ? "Registered! Now log in." : (j.detail || "Error"), r.ok);
-  if (r.ok) {
-    resetAuthMode();
-    document.getElementById("loginUser").value = u;
-  }
-}
-
-async function doLogin() {
-  const u = loginUser.value.trim(), p = loginPass.value;
-  const r = await fetch("/api/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username: u, password: p })
-  });
-  const j = await r.json();
-  if (!r.ok) { setMsg("authMsg", j.detail || "Login failed", false); return; }
-  token = j.access_token;
-  localStorage.setItem("token", token);
-
-  await fetch("/api/cart/merge", { method: "POST", headers: authHeaders() });
-
-  await loadMe();
-  setMsg("authMsg", "Logged in ✔", true);
-  await loadProducts();
-  await loadCart();
-  if (user) loadOrders();
-}
-
-function logout() {
-  token = null; user = null; editingId = null;
-  localStorage.removeItem("token");
-  renderUserBox();
-  applyRoleUI();
-  loadProducts();
-  loadCart();
-  document.getElementById("orders").innerHTML = "";
 }
 
 async function loadMe() {
-  if (!token) { user = null; renderUserBox(); applyRoleUI(); return; }
+  if (!token) { user = null; renderUserBox(); return; }
   const r = await fetch("/api/me", { headers: authHeaders() });
   if (!r.ok) { user = null; token = null; localStorage.removeItem("token"); }
   else user = await r.json();
   renderUserBox();
-  applyRoleUI();
+}
+
+function logout() {
+  token = null; user = null; localStorage.removeItem("token");
+  renderUserBox();
+  if (typeof onLogout === "function") onLogout();
+  else window.location.reload();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+"""
+
+
+# ----------------------------- PAGE: HOME -----------------------------------
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<title>Shop Test Lab v4.3 — Home</title>
+<style>__SHARED_CSS__</style>
+</head>
+<body data-testid="app-root">
+<header data-testid="app-header">
+  <h1 data-testid="app-title">🛒 Shop Test Lab v4.3</h1>
+  __USER_BOX__
+</header>
+<div class="container">
+  <div class="card" data-testid="products-card">
+    <h2 id="productsHeading" data-testid="products-heading">Products</h2>
+    <div id="adminPanel" class="card hidden" style="background:#fff7ed;border:1px solid #fed7aa;" data-testid="admin-panel" data-visible="false">
+      <h3 style="margin-top:0;color:#9a3412;">➕ Add New Product (Admin)</h3>
+      <input id="npName" data-testid="admin-new-product-name" placeholder="Product name (required)" />
+      <textarea id="npDesc" data-testid="admin-new-product-description" placeholder="Description (optional)"></textarea>
+      <div class="row">
+        <input id="npPrice" data-testid="admin-new-product-price" type="number" step="0.01" min="0.01" placeholder="Price" />
+        <input id="npStock" data-testid="admin-new-product-stock" type="number" min="0" step="1" placeholder="Stock" />
+      </div>
+      <button data-testid="admin-create-product-btn" onclick="createProduct()">Create Product</button>
+      <button class="secondary" onclick="clearProductForm()">Clear</button>
+      <div id="npMsg" data-testid="admin-create-msg"></div>
+    </div>
+    <div id="products" data-testid="product-list"></div>
+  </div>
+  <div class="card" data-testid="cart-card" data-visible="true">
+    <h2>Cart</h2>
+    <div id="cartItems" data-testid="cart-items"></div>
+    <div class="cart-total" id="cartTotal" data-testid="cart-total">Total: $0.00</div>
+    <button id="checkoutBtn" data-testid="checkout-btn" style="margin-top:10px;width:100%;"
+            onclick="window.location='/checkout'">Go to Checkout</button>
+  </div>
+</div>
+__FOOTER__
+<script>
+__SHARED_JS__
+
+function applyRoleUI() {
+  const admin = isAdmin();
+  document.getElementById("adminPanel").classList.toggle("hidden", !admin);
+  document.getElementById("adminPanel").dataset.visible = String(admin);
+  document.getElementById("productsHeading").textContent =
+    admin ? "Inventory (Admin)" : "Products";
 }
 
 async function loadProducts() {
   const r = await fetch("/api/products");
   const items = await r.json();
   const admin = isAdmin();
-
-  const container = document.getElementById("products");
-  if (!items.length) {
-    container.innerHTML = "<div class='muted' data-testid='products-empty'>No products.</div>";
-    return;
-  }
-
-  container.innerHTML = items.map(p => {
+  const c = document.getElementById("products");
+  if (!items.length) { c.innerHTML = "<div class='muted'>No products.</div>"; return; }
+  c.innerHTML = items.map(p => {
     if (admin) {
-      if (editingId === p.id) {
-        return `
-          <div class="product editing"
-               data-testid="product-row-${p.id}"
-               data-editing="true">
-            <div class="inline-edit">
-              <input id="eName-${p.id}"  data-testid="edit-name-${p.id}"  value="${escapeAttr(p.name)}"  placeholder="name" />
-              <input id="eDesc-${p.id}"  data-testid="edit-desc-${p.id}"  value="${escapeAttr(p.description || '')}" placeholder="description" />
-              <input id="ePrice-${p.id}" data-testid="edit-price-${p.id}" type="number" step="0.01" min="0.01" value="${p.price}" />
-              <input id="eStock-${p.id}" data-testid="edit-stock-${p.id}" type="number" min="0" step="1" value="${p.stock}" />
-              <button class="small"            data-testid="save-edit-${p.id}"   onclick="saveEdit(${p.id})">Save</button>
-              <button class="small secondary"  data-testid="cancel-edit-${p.id}" onclick="cancelEdit()">Cancel</button>
-            </div>
-          </div>`;
-      }
-      return `
-        <div class="product"
-             data-testid="product-row-${p.id}"
-             data-product-id="${p.id}"
-             data-editing="false">
+      return `<div class="card" style="margin:8px 0;padding:10px;" data-testid="product-row-${p.id}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+          <div><strong data-testid="product-name-${p.id}">${escapeHtml(p.name)}</strong>
+            <div class="muted">${escapeHtml(p.description||'')} — $${p.price.toFixed(2)} — stock: ${p.stock}</div>
+          </div>
           <div>
-            <div><strong data-testid="product-name-${p.id}">${escapeHtml(p.name)}</strong></div>
-            <div class="muted" data-testid="product-meta-${p.id}">
-              ${escapeHtml(p.description || '')} — $${p.price.toFixed(2)} — stock: ${p.stock}
-            </div>
+            <button class="danger small" data-testid="delete-product-${p.id}" onclick="deleteProduct(${p.id})">Delete</button>
           </div>
-          <div class="actions">
-            <button class="small secondary"
-                    data-testid="edit-product-${p.id}"
-                    onclick="startEdit(${p.id})">Edit</button>
-            <button class="small danger"
-                    data-testid="delete-product-${p.id}"
-                    onclick="deleteProduct(${p.id})">Delete</button>
-          </div>
-        </div>`;
-    }
-    return `
-      <div class="product"
-           data-testid="product-row-${p.id}"
-           data-product-id="${p.id}">
-        <div>
-          <div><strong data-testid="product-name-${p.id}">${escapeHtml(p.name)}</strong></div>
-          <div class="muted" data-testid="product-meta-${p.id}">
-            ${escapeHtml(p.description || '')} — $${p.price.toFixed(2)} — stock: ${p.stock}
-          </div>
-        </div>
-        <div class="actions">
-          <button data-testid="add-to-cart-${p.id}"
-                  onclick="addToCart(${p.id})">Add to Cart</button>
         </div>
       </div>`;
+    }
+    return `<div class="card" style="margin:8px 0;padding:10px;" data-testid="product-row-${p.id}">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+        <div><strong data-testid="product-name-${p.id}">${escapeHtml(p.name)}</strong>
+          <div class="muted">${escapeHtml(p.description||'')} — $${p.price.toFixed(2)} — stock: ${p.stock}</div>
+        </div>
+        <button data-testid="add-to-cart-${p.id}" onclick="addToCart(${p.id})">Add to Cart</button>
+      </div>
+    </div>`;
   }).join("");
 }
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({
-    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
-  }[c]));
-}
-function escapeAttr(s) { return escapeHtml(s); }
-
-function clearProductForm() {
-  document.getElementById("npName").value = "";
-  document.getElementById("npDesc").value = "";
-  document.getElementById("npPrice").value = "";
-  document.getElementById("npStock").value = "";
-  document.getElementById("npMsg").innerHTML = "";
-}
-
-async function createProduct() {
-  const name = document.getElementById("npName").value.trim();
-  const description = document.getElementById("npDesc").value.trim();
-  const price = parseFloat(document.getElementById("npPrice").value);
-  const stock = parseInt(document.getElementById("npStock").value, 10);
-
-  if (!name) { setMsg("npMsg", "Name is required", false); return; }
-  if (!(price > 0)) { setMsg("npMsg", "Price must be > 0", false); return; }
-  if (!(stock >= 0)) { setMsg("npMsg", "Stock must be >= 0", false); return; }
-
-  const r = await fetch("/api/products", {
-    method: "POST",
-    headers: jsonHeaders(),
-    body: JSON.stringify({ name, description, price, stock })
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) { setMsg("npMsg", j.detail || "Create failed", false); return; }
-  setMsg("npMsg", `Created "${j.name}" (#${j.id})`, true);
-  clearProductForm();
-  loadProducts();
-}
-
-function startEdit(id) { editingId = id; loadProducts(); }
-function cancelEdit() { editingId = null; loadProducts(); }
-
-async function saveEdit(id) {
-  const name = document.getElementById("eName-" + id).value.trim();
-  const description = document.getElementById("eDesc-" + id).value.trim();
-  const price = parseFloat(document.getElementById("ePrice-" + id).value);
-  const stock = parseInt(document.getElementById("eStock-" + id).value, 10);
-
-  if (!name) { alert("Name required"); return; }
-  if (!(price > 0)) { alert("Price must be > 0"); return; }
-  if (!(stock >= 0)) { alert("Stock must be >= 0"); return; }
-
-  const r = await fetch("/api/products/" + id, {
-    method: "PATCH",
-    headers: jsonHeaders(),
-    body: JSON.stringify({ name, description, price, stock })
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    alert(j.detail || "Update failed");
-    return;
-  }
-  editingId = null;
-  loadProducts();
-}
-
-async function deleteProduct(productId) {
-  if (!confirm("Delete this product?")) return;
-  const r = await fetch("/api/products/" + productId, {
-    method: "DELETE",
-    headers: authHeaders()
-  });
-  if (r.status === 204) {
-    loadProducts();
-  } else {
-    const j = await r.json().catch(() => ({}));
-    alert(j.detail || "Delete failed");
-  }
-}
-
-async function addToCart(productId) {
+async function addToCart(id) {
   const r = await fetch("/api/cart/add", {
-    method: "POST",
-    headers: jsonHeaders(),
-    body: JSON.stringify({ product_id: productId, quantity: 1 })
+    method: "POST", headers: jsonHeaders(),
+    body: JSON.stringify({ product_id: id, quantity: 1 })
   });
-  const j = await r.json();
-  if (!r.ok) { alert(j.detail || "Error"); return; }
+  if (!r.ok) { alert((await r.json()).detail || "Error"); return; }
   loadCart();
 }
-
+async function deleteProduct(id) {
+  if (!confirm("Delete?")) return;
+  const r = await fetch("/api/products/" + id, { method: "DELETE", headers: authHeaders() });
+  if (r.status === 204) loadProducts(); else alert("Delete failed");
+}
 async function loadCart() {
-  if (isAdmin()) return;
-
   const r = await fetch("/api/cart", { headers: authHeaders() });
   const j = await r.json();
-
   document.getElementById("cartItems").innerHTML = j.items.length
-    ? j.items.map(i => `
-        <div class="cart-item"
-             data-testid="cart-row-${i.product_id}"
-             data-product-id="${i.product_id}"
-             data-quantity="${i.quantity}">
-          <span data-testid="cart-item-name-${i.product_id}">${escapeHtml(i.name)} × ${i.quantity}</span>
-          <span>
-            <span data-testid="cart-item-subtotal-${i.product_id}">$${(i.price * i.quantity).toFixed(2)}</span>
-            <button class="secondary small"
-                    data-testid="cart-remove-${i.product_id}"
-                    style="margin-left:6px;"
-                    onclick="removeItem(${i.product_id})">✕</button>
-          </span>
-        </div>`).join("")
-    : "<div class='muted' data-testid='cart-empty'>Empty</div>";
-
+    ? j.items.map(i => `<div class="cart-item">
+        <span>${escapeHtml(i.name)} × ${i.quantity}</span>
+        <span>$${(i.price*i.quantity).toFixed(2)}
+          <button class="secondary small" style="margin-left:6px;" onclick="removeItem(${i.product_id})">✕</button>
+        </span>
+      </div>`).join("")
+    : "<div class='muted'>Empty</div>";
   document.getElementById("cartTotal").textContent = "Total: $" + j.total.toFixed(2);
-  document.getElementById("cartTotal").dataset.total = j.total.toFixed(2);
-
-  const co = document.getElementById("checkoutBtn");
-  const loggedIn = isLoggedIn();
-  co.disabled = false;
-  co.dataset.enabled = "true";
-  co.textContent = loggedIn ? "Checkout" : "Checkout as guest";
-  co.style.opacity = "1";
-  co.style.cursor = "pointer";
 }
-
-async function removeItem(productId) {
-  const r = await fetch("/api/cart/item/" + productId, {
-    method: "DELETE",
-    headers: authHeaders()
-  });
-  if (!r.ok && r.status !== 204) {
-    const j = await r.json().catch(() => ({}));
-    alert(j.detail || "Remove failed");
-  }
+async function removeItem(id) {
+  await fetch("/api/cart/item/" + id, { method: "DELETE", headers: authHeaders() });
   loadCart();
-}
-
-async function checkout() {
-  const r = await fetch("/api/checkout", { method: "POST", headers: authHeaders() });
-  const j = await r.json();
-  if (!r.ok) { setMsg("cartMsg", j.detail || "Checkout failed", false); return; }
-  setMsg("cartMsg", `Order ${j.order_id.slice(0,8)}… placed for $${j.total}`, true);
-  loadCart(); loadProducts(); loadOrders();
-}
-
-async function loadOrders() {
-  if (isAdmin()) return;
-  const r = await fetch("/api/orders", { headers: authHeaders() });
-  const orders = await r.json();
-  document.getElementById("orders").innerHTML = orders.length
-    ? orders.map(o => `
-        <div style="border-bottom:1px solid #eee; padding:8px 0;"
-             data-testid="order-row-${o.id}"
-             data-order-id="${o.id}">
-          <div data-testid="order-summary-${o.id}">
-            <strong>${o.id.slice(0,8)}…</strong> — $${o.total.toFixed(2)} — ${o.status}
-          </div>
-          <div class="muted" data-testid="order-items-${o.id}">
-            ${o.items.map(i => `${escapeHtml(i.product_name)} ×${i.quantity}`).join(", ")}
-          </div>
-        </div>`).join("")
-    : "<div class='muted' data-testid='orders-empty'>No orders yet</div>";
 }
 
 (async function init() {
   await loadMe();
+  applyRoleUI();
   await loadProducts();
   await loadCart();
-  loadOrders();
 })();
 </script>
 </body>
@@ -1504,13 +1328,587 @@ async function loadOrders() {
 """
 
 
+# ----------------------------- PAGE: LOGIN ----------------------------------
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<title>Shop Test Lab v4.3 — Login</title>
+<style>__SHARED_CSS__</style>
+</head>
+<body data-testid="login-root">
+<header data-testid="app-header">
+  <h1 data-testid="app-title">🛒 Sign In</h1>
+  __USER_BOX__
+</header>
+<div class="container" style="max-width:480px;">
+  <div class="card">
+    <h2>Sign in to your account</h2>
+    <p class="muted">Use your username and password.</p>
+    <input id="loginUser" data-testid="login-username" placeholder="Username" autocomplete="username" />
+    <input id="loginPass" data-testid="login-password" type="password" placeholder="Password" autocomplete="current-password" />
+    <button data-testid="login-submit-btn" onclick="submitLogin()" style="width:100%;margin-top:8px;">Sign In</button>
+    <div id="loginMsg" data-testid="login-msg"></div>
+    <p class="muted" style="margin-top:16px;">
+      Don't have an account?
+      <a href="/register" data-testid="login-goto-register">Create one</a>
+    </p>
+  </div>
+</div>
+__FOOTER__
+<script>
+__SHARED_JS__
+
+async function submitLogin() {
+  const username = document.getElementById("loginUser").value.trim();
+  const password = document.getElementById("loginPass").value;
+  if (!username || !password) {
+    setMsg("loginMsg", "Username and password are required", false);
+    return;
+  }
+  const r = await fetch("/api/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password })
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { setMsg("loginMsg", j.detail || "Login failed", false); return; }
+  token = j.access_token;
+  localStorage.setItem("token", token);
+  await fetch("/api/cart/merge", { method: "POST", headers: authHeaders() });
+  await loadMe();
+  setMsg("loginMsg", "Logged in ✔  Redirecting…", true);
+  setTimeout(() => window.location = "/", 600);
+}
+
+(async function init() {
+  await loadMe();
+  if (user) window.location = "/";
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ----------------------------- PAGE: REGISTER -------------------------------
+REGISTER_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<title>Shop Test Lab v4.3 — Register</title>
+<style>__SHARED_CSS__</style>
+</head>
+<body data-testid="register-root">
+<header data-testid="app-header">
+  <h1 data-testid="app-title">🛒 Register</h1>
+  __USER_BOX__
+</header>
+
+<!-- Modal shown to already-signed-in users -->
+<div class="modal-overlay hidden" id="alreadySignedInModal" data-testid="register-signed-in-modal">
+  <div class="modal-box">
+    <h2>You're already signed in</h2>
+    <p>
+      You are currently signed in as <strong id="modalUsername">(user)</strong>.
+      To register a new account, we need to log you out first.
+    </p>
+    <p>Do you want to log out and open the registration form?</p>
+    <div class="modal-actions">
+      <button class="secondary" data-testid="register-modal-cancel-btn" onclick="cancelModal()">Cancel</button>
+      <button data-testid="register-modal-confirm-btn" onclick="confirmRegister()">Registration</button>
+    </div>
+  </div>
+</div>
+
+<div class="container">
+  <div class="card">
+    <h2>Create Your Account</h2>
+    <p class="muted">Card info is optional and only the last 4 digits are stored.</p>
+
+    <h3>Login credentials</h3>
+    <input id="regUser" data-testid="register-username" placeholder="Username *"
+           oninput="debouncedCheckUsername()" />
+    <div id="userAvailMsg" data-testid="register-username-availability"></div>
+    <input id="regPass" data-testid="register-password" type="password" placeholder="Password * (min 4 chars)" />
+
+    <h3>Personal information</h3>
+    <div class="row">
+      <input id="regFirstName" data-testid="register-first-name" placeholder="First name" />
+      <input id="regLastName" data-testid="register-last-name" placeholder="Last name" />
+    </div>
+    <input id="regAddress1" data-testid="register-address1" placeholder="Address line 1" />
+    <input id="regAddress2" data-testid="register-address2" placeholder="Address line 2 (optional)" />
+    <div class="row">
+      <input id="regCity" data-testid="register-city" placeholder="City" />
+      <input id="regState" data-testid="register-state" placeholder="State / Province" />
+    </div>
+    <div class="row">
+      <input id="regCountry" data-testid="register-country" placeholder="Country" />
+      <input id="regPhone" data-testid="register-phone" placeholder="Phone" />
+    </div>
+
+    <h3>Payment method (optional)</h3>
+    <input id="regCardNumber" data-testid="register-card-number" placeholder="Card number (digits only)" maxlength="19" />
+    <div class="row3">
+      <input id="regCardExpiry" data-testid="register-card-expiry" placeholder="MM/YY" maxlength="5" />
+      <input id="regCardCvv" data-testid="register-card-cvv" placeholder="CVV" maxlength="4" type="password" />
+      <div></div>
+    </div>
+    <p class="muted">Card number and CVV are never stored — only brand, last 4, and expiry.</p>
+
+    <button data-testid="register-submit-btn" onclick="submitRegistration()" style="width:100%;margin-top:12px;">
+      Create Account
+    </button>
+    <div id="regMsg" data-testid="register-msg"></div>
+
+    <p class="muted" style="margin-top:16px;">
+      Already have an account?
+      <a href="/login" data-testid="register-goto-login">Log in</a>.
+    </p>
+  </div>
+</div>
+__FOOTER__
+<script>
+__SHARED_JS__
+
+// ---- Modal for signed-in users -----------------------------------------
+function showSignedInModal() {
+  document.getElementById("modalUsername").textContent = user.username;
+  document.getElementById("alreadySignedInModal").classList.remove("hidden");
+}
+function cancelModal() {
+  // Send the user back to the shop
+  window.location = "/";
+}
+function confirmRegister() {
+  // Log out (clears localStorage token + in-memory user) then reload /register
+  token = null;
+  user = null;
+  localStorage.removeItem("token");
+  window.location = "/register";
+}
+
+// ---- Username availability check ---------------------------------------
+let usernameCheckTimer = null;
+
+function debouncedCheckUsername() {
+  clearTimeout(usernameCheckTimer);
+  usernameCheckTimer = setTimeout(checkUsername, 350);
+}
+
+async function checkUsername() {
+  const el = document.getElementById("regUser");
+  const msg = document.getElementById("userAvailMsg");
+  const u = el.value.trim();
+  if (!u) { msg.innerHTML = ""; return; }
+  if (u.length < 3) {
+    msg.innerHTML = `<div class="msg err" data-testid="username-too-short">Username must be at least 3 characters</div>`;
+    return;
+  }
+  try {
+    const r = await fetch("/api/username-available?username=" + encodeURIComponent(u));
+    const j = await r.json();
+    if (!r.ok) { msg.innerHTML = ""; return; }
+    if (j.available) {
+      msg.innerHTML = `<div class="msg ok" data-testid="username-available-msg">"${escapeHtml(u)}" is available ✔</div>`;
+    } else {
+      msg.innerHTML = `<div class="msg err" data-testid="username-taken-msg">${escapeHtml(j.reason || "Username already taken")}</div>`;
+    }
+  } catch {
+    msg.innerHTML = "";  // network issue — fall back to server-side 409 on submit
+  }
+}
+
+// ---- Registration submit -----------------------------------------------
+async function submitRegistration() {
+  const username = document.getElementById("regUser").value.trim();
+  const password = document.getElementById("regPass").value;
+  if (!username || !password) {
+    setMsg("regMsg", "Username and password are required", false);
+    return;
+  }
+  if (username.length < 3 || password.length < 4) {
+    setMsg("regMsg", "Username must be ≥3 chars and password ≥4 chars", false);
+    return;
+  }
+
+  // Client-side duplicate pre-check (server re-checks anyway)
+  const avail = await fetch("/api/username-available?username=" + encodeURIComponent(username));
+  if (avail.ok) {
+    const aj = await avail.json();
+    if (!aj.available) {
+      setMsg("regMsg", aj.reason || "Username already taken", false);
+      return;
+    }
+  }
+
+  const payload = {
+    username, password,
+    first_name: document.getElementById("regFirstName").value.trim(),
+    last_name: document.getElementById("regLastName").value.trim(),
+    address1: document.getElementById("regAddress1").value.trim(),
+    address2: document.getElementById("regAddress2").value.trim(),
+    city: document.getElementById("regCity").value.trim(),
+    state: document.getElementById("regState").value.trim(),
+    country: document.getElementById("regCountry").value.trim(),
+    phone: document.getElementById("regPhone").value.trim(),
+    card_number: document.getElementById("regCardNumber").value.trim() || null,
+    card_expiry: document.getElementById("regCardExpiry").value.trim() || null,
+    card_cvv: document.getElementById("regCardCvv").value.trim() || null,
+  };
+
+  const r = await fetch("/api/register", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const j = await r.json().catch(() => ({}));
+
+  if (r.status === 409) {
+    setMsg("regMsg", "That username is already taken. Please choose another.", false);
+    return;
+  }
+  if (!r.ok) {
+    setMsg("regMsg", j.detail || "Registration failed", false);
+    return;
+  }
+
+  setMsg("regMsg", `Account "${j.username}" created! Logging you in…`, true);
+
+  const login = await fetch("/api/login", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password })
+  });
+  if (login.ok) {
+    const lj = await login.json();
+    token = lj.access_token;
+    localStorage.setItem("token", token);
+    setTimeout(() => window.location = "/profile", 800);
+  }
+}
+
+// ---- Init ---------------------------------------------------------------
+(async function init() {
+  await loadMe();
+  // If already signed in → show the modal instead of letting them register blindly
+  if (user) showSignedInModal();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ----------------------------- PAGE: PROFILE --------------------------------
+PROFILE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<title>Shop Test Lab v4.3 — My Profile</title>
+<style>__SHARED_CSS__</style>
+</head>
+<body data-testid="profile-root">
+<header data-testid="app-header">
+  <h1 data-testid="app-title">🛒 My Profile</h1>
+  __USER_BOX__
+</header>
+<div class="container">
+  <div class="card" id="authGuard" data-testid="profile-auth-guard" style="display:none;">
+    <h2>Please sign in</h2>
+    <p>This page is only available to registered, signed-in users.</p>
+    <p>
+      <a href="/login" class="nav-btn" data-testid="profile-goto-login">Log in</a>
+      &nbsp;
+      <a href="/register" class="nav-btn secondary" data-testid="profile-goto-register">Register</a>
+    </p>
+  </div>
+
+  <div class="card hidden" id="profileFormCard" data-testid="profile-card">
+    <h2>Edit Your Profile</h2>
+
+    <h3>Login (read-only)</h3>
+    <input id="pUser" data-testid="profile-username" readonly />
+    <input id="pRole" data-testid="profile-role" readonly />
+
+    <h3>Personal information</h3>
+    <div class="row">
+      <input id="pFirstName" data-testid="profile-first-name" placeholder="First name" />
+      <input id="pLastName" data-testid="profile-last-name" placeholder="Last name" />
+    </div>
+    <input id="pAddress1" data-testid="profile-address1" placeholder="Address line 1" />
+    <input id="pAddress2" data-testid="profile-address2" placeholder="Address line 2" />
+    <div class="row">
+      <input id="pCity" data-testid="profile-city" placeholder="City" />
+      <input id="pState" data-testid="profile-state" placeholder="State" />
+    </div>
+    <div class="row">
+      <input id="pCountry" data-testid="profile-country" placeholder="Country" />
+      <input id="pPhone" data-testid="profile-phone" placeholder="Phone" />
+    </div>
+
+    <h3>Payment method</h3>
+    <div id="cardOnFile" data-testid="profile-card-on-file" class="muted" style="margin-bottom:8px;"></div>
+    <input id="pCardNumber" data-testid="profile-card-number"
+           placeholder="New card number (leave blank to keep current)" maxlength="19" />
+    <div class="row3">
+      <input id="pCardExpiry" data-testid="profile-card-expiry" placeholder="MM/YY" maxlength="5" />
+      <input id="pCardCvv" data-testid="profile-card-cvv" placeholder="CVV" maxlength="4" type="password" />
+      <div></div>
+    </div>
+
+    <button data-testid="profile-save-btn" onclick="saveProfile()" style="width:100%;margin-top:12px;">
+      Save Changes
+    </button>
+    <div id="profMsg" data-testid="profile-msg"></div>
+  </div>
+</div>
+__FOOTER__
+<script>
+__SHARED_JS__
+
+function fill(id, value) { document.getElementById(id).value = value || ""; }
+
+async function loadProfile() {
+  if (!token) {
+    document.getElementById("authGuard").style.display = "block";
+    return;
+  }
+  const r = await fetch("/api/profile", { headers: authHeaders() });
+  if (r.status === 401) {
+    document.getElementById("authGuard").style.display = "block";
+    return;
+  }
+  const p = await r.json();
+  document.getElementById("authGuard").style.display = "none";
+  document.getElementById("profileFormCard").classList.remove("hidden");
+
+  fill("pUser", p.username);
+  fill("pRole", p.role);
+  fill("pFirstName", p.first_name);
+  fill("pLastName", p.last_name);
+  fill("pAddress1", p.address1);
+  fill("pAddress2", p.address2);
+  fill("pCity", p.city);
+  fill("pState", p.state);
+  fill("pCountry", p.country);
+  fill("pPhone", p.phone);
+  fill("pCardExpiry", p.card_expiry);
+  const cardLine = document.getElementById("cardOnFile");
+  cardLine.textContent = p.card_last4
+    ? `Card on file: ${p.card_brand} •••• ${p.card_last4} (exp ${p.card_expiry})`
+    : "No card on file.";
+}
+
+async function saveProfile() {
+  const payload = {
+    first_name: document.getElementById("pFirstName").value.trim(),
+    last_name: document.getElementById("pLastName").value.trim(),
+    address1: document.getElementById("pAddress1").value.trim(),
+    address2: document.getElementById("pAddress2").value.trim(),
+    city: document.getElementById("pCity").value.trim(),
+    state: document.getElementById("pState").value.trim(),
+    country: document.getElementById("pCountry").value.trim(),
+    phone: document.getElementById("pPhone").value.trim(),
+    card_expiry: document.getElementById("pCardExpiry").value.trim() || null,
+    card_number: document.getElementById("pCardNumber").value.trim() || null,
+    card_cvv: document.getElementById("pCardCvv").value.trim() || null,
+  };
+  const r = await fetch("/api/profile", {
+    method: "PUT", headers: jsonHeaders(), body: JSON.stringify(payload)
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { setMsg("profMsg", j.detail || "Save failed", false); return; }
+  setMsg("profMsg", "Profile saved ✔", true);
+  loadProfile();
+}
+
+(async function init() {
+  await loadMe();
+  await loadProfile();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ----------------------------- PAGE: CHECKOUT -------------------------------
+CHECKOUT_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<title>Shop Test Lab v4.3 — Checkout</title>
+<style>__SHARED_CSS__</style>
+</head>
+<body data-testid="checkout-root">
+<header data-testid="app-header">
+  <h1 data-testid="app-title">🛒 Checkout</h1>
+  __USER_BOX__
+</header>
+<div class="container">
+  <div class="card" data-testid="checkout-cart-summary">
+    <h2>Order Summary</h2>
+    <div id="summaryItems" data-testid="checkout-items"></div>
+    <div class="cart-total" id="summaryTotal" data-testid="checkout-total">Total: $0.00</div>
+  </div>
+
+  <div class="card" data-testid="checkout-address-card">
+    <h2>Shipping Address</h2>
+    <div class="row">
+      <input id="shipFirstName" data-testid="checkout-ship-first-name" placeholder="First name" />
+      <input id="shipLastName" data-testid="checkout-ship-last-name" placeholder="Last name" />
+    </div>
+    <input id="shipAddress1" data-testid="checkout-ship-address1" placeholder="Address line 1" />
+    <input id="shipAddress2" data-testid="checkout-ship-address2" placeholder="Address line 2" />
+    <div class="row">
+      <input id="shipCity" data-testid="checkout-ship-city" placeholder="City" />
+      <input id="shipState" data-testid="checkout-ship-state" placeholder="State" />
+    </div>
+    <div class="row">
+      <input id="shipCountry" data-testid="checkout-ship-country" placeholder="Country" />
+      <input id="shipPhone" data-testid="checkout-ship-phone" placeholder="Phone" />
+    </div>
+  </div>
+
+  <div class="card" data-testid="checkout-payment-card">
+    <h2>Payment (optional)</h2>
+    <p class="muted">Card number and CVV are never stored — only brand, last 4, and expiry.</p>
+    <input id="payCardNumber" data-testid="checkout-card-number" placeholder="Card number" maxlength="19" />
+    <div class="row3">
+      <input id="payCardExpiry" data-testid="checkout-card-expiry" placeholder="MM/YY" maxlength="5" />
+      <input id="payCardCvv" data-testid="checkout-card-cvv" placeholder="CVV" maxlength="4" type="password" />
+      <div></div>
+    </div>
+  </div>
+
+  <button data-testid="checkout-place-order-btn" onclick="placeOrder()" style="width:100%;">
+    Place Order
+  </button>
+  <div id="checkoutMsg" data-testid="checkout-msg"></div>
+
+  <div class="card hidden" id="confirmation" data-testid="checkout-confirmation" style="margin-top:16px;">
+    <h2>Order Confirmed</h2>
+    <p>Order ID: <strong id="confirmOrderId"></strong></p>
+    <p>Total: <strong id="confirmTotal"></strong></p>
+    <p><a href="/" data-testid="checkout-back-home">Back to Home</a></p>
+  </div>
+</div>
+__FOOTER__
+<script>
+__SHARED_JS__
+
+function fill(id, value) { document.getElementById(id).value = value || ""; }
+
+async function loadSummary() {
+  const r = await fetch("/api/cart", { headers: authHeaders() });
+  const j = await r.json();
+  document.getElementById("summaryItems").innerHTML = j.items.length
+    ? j.items.map(i => `<div class="cart-item">
+        <span>${escapeHtml(i.name)} × ${i.quantity}</span>
+        <span>$${(i.price*i.quantity).toFixed(2)}</span>
+      </div>`).join("")
+    : "<div class='muted'>Cart is empty — add items from the Home page.</div>";
+  document.getElementById("summaryTotal").textContent = "Total: $" + j.total.toFixed(2);
+
+  if (user) {
+    const p = await fetch("/api/profile", { headers: authHeaders() })
+      .then(r => r.json()).catch(() => ({}));
+    if (p && p.first_name !== undefined) {
+      fill("shipFirstName", p.first_name); fill("shipLastName", p.last_name);
+      fill("shipAddress1", p.address1); fill("shipAddress2", p.address2);
+      fill("shipCity", p.city); fill("shipState", p.state);
+      fill("shipCountry", p.country); fill("shipPhone", p.phone);
+      fill("payCardExpiry", p.card_expiry);
+    }
+  }
+}
+
+async function placeOrder() {
+  const payload = {
+    ship_first_name: document.getElementById("shipFirstName").value.trim(),
+    ship_last_name: document.getElementById("shipLastName").value.trim(),
+    ship_address1: document.getElementById("shipAddress1").value.trim(),
+    ship_address2: document.getElementById("shipAddress2").value.trim(),
+    ship_city: document.getElementById("shipCity").value.trim(),
+    ship_state: document.getElementById("shipState").value.trim(),
+    ship_country: document.getElementById("shipCountry").value.trim(),
+    ship_phone: document.getElementById("shipPhone").value.trim(),
+    card_number: document.getElementById("payCardNumber").value.trim() || null,
+    card_expiry: document.getElementById("payCardExpiry").value.trim() || null,
+    card_cvv: document.getElementById("payCardCvv").value.trim() || null,
+  };
+  const url = user ? "/api/checkout/customer" : "/api/checkout/guest";
+  const r = await fetch(url, {
+    method: "POST", headers: jsonHeaders(), body: JSON.stringify(payload)
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { setMsg("checkoutMsg", j.detail || "Checkout failed", false); return; }
+  setMsg("checkoutMsg", `Order placed for $${j.total}`, true);
+  document.getElementById("confirmOrderId").textContent = j.order_id;
+  document.getElementById("confirmTotal").textContent = `$${j.total.toFixed(2)}`;
+  document.getElementById("confirmation").classList.remove("hidden");
+  loadSummary();
+}
+
+(async function init() {
+  await loadMe();
+  await loadSummary();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ----------------------------- PAGE ROUTES ----------------------------------
+def _page(html: str) -> HTMLResponse:
+    rendered = (
+        html
+        .replace("__SHARED_CSS__", SHARED_CSS)
+        .replace("__SHARED_JS__", SHARED_JS)
+        .replace("__USER_BOX__", USER_BOX_HTML)
+        .replace("__FOOTER__", footer_html(True))
+    )
+    return HTMLResponse(rendered)
+
+
 @app.get("/", response_class=HTMLResponse)
-def index():
-    return INDEX_HTML
+def page_home(request: Request):
+    return _page(INDEX_HTML)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def page_login(request: Request):
+    return _page(LOGIN_HTML)
+
+
+@app.get("/register", response_class=HTMLResponse)
+def page_register():
+    return _page(REGISTER_HTML)
+
+
+@app.get("/profile", response_class=HTMLResponse)
+def page_profile(request: Request):
+    return _page(PROFILE_HTML)
+
+
+@app.get("/checkout", response_class=HTMLResponse)
+def page_checkout():
+    return _page(CHECKOUT_HTML)
 
 
 # ----------------------------- ENTRYPOINT -----------------------------------
 if __name__ == "__main__":
     print(f"Database: {database_description()}")
-    print("Server: http://localhost:8000  |  Docs: http://localhost:8000/docs")
+    print("Pages:")
+    print("  http://localhost:8000/          — Shop")
+    print("  http://localhost:8000/login     — Login")
+    print("  http://localhost:8000/register  — Registration")
+    print("  http://localhost:8000/profile   — Profile (auth required)")
+    print("  http://localhost:8000/checkout  — Checkout")
+    print("API docs: http://localhost:8000/docs")
     uvicorn.run(app, host="0.0.0.0", port=8000)
