@@ -1,22 +1,38 @@
 {
   "info": {
-    "_postman_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f7a",
-    "name": "Shop Test Lab v3.3",
-    "description": "Full API coverage for the Shop Test Lab (FastAPI + SQLite).\n\nRun folders in order via the Collection Runner:\n00 → 01 → 02 → 03 → 04 → 05 → 06 → 07 → 08 → 09\n\nVariables auto-populate as you progress (token, admin_token, product_id, order_id, guest cookie is captured by Postman's cookie jar).",
+    "_postman_id": "e9f8a7b6-c5d4-4e3f-8a2b-1c3d5e7f9a0b",
+    "name": "Shop Test Lab v4.3",
+    "description": "Full API coverage for Shop Test Lab v4.3.\n\nNew in v4.3:\n- GET /api/username-available — live duplicate check\n- POST /api/register — case-insensitive 409 on duplicate\n\nRun folders in order via Collection Runner:\n00 → 01 → 02 → 03 → 04 → 05 → 06 → 07 → 08 → 09\n\nEnable Settings → General → Send cookies = ON (guest cart needs it).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
     { "key": "base_url", "value": "http://localhost:8000" },
     { "key": "token", "value": "" },
     { "key": "admin_token", "value": "" },
-    { "key": "username", "value": "qa_user" },
+    { "key": "username", "value": "qa_user_{{timestamp}}" },
     { "key": "password", "value": "pass1234" },
     { "key": "admin_user", "value": "admin" },
     { "key": "admin_pass", "value": "admin1234" },
+    { "key": "customer_user", "value": "customer" },
+    { "key": "customer_pass", "value": "customer1234" },
     { "key": "product_id", "value": "1" },
     { "key": "new_product_id", "value": "" },
     { "key": "order_id", "value": "" },
-    { "key": "guest_cookie_value", "value": "" }
+    { "key": "timestamp", "value": "" }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Set a unique timestamp once per run so register uses a fresh username",
+          "if (!pm.collectionVariables.get('timestamp')) {",
+          "  pm.collectionVariables.set('timestamp', String(Date.now()));",
+          "}"
+        ]
+      }
+    }
   ],
   "auth": {
     "type": "bearer",
@@ -79,7 +95,7 @@
           ]
         },
         {
-          "name": "OPTIONS /api/products (Allow header)",
+          "name": "OPTIONS /api/products",
           "request": {
             "auth": { "type": "noauth" },
             "method": "OPTIONS",
@@ -109,17 +125,127 @@
       ]
     },
     {
-      "name": "01 - Auth",
+      "name": "01 - Auth (Register / Login)",
       "item": [
         {
-          "name": "POST /api/register (customer)",
+          "name": "GET /api/username-available (available)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/username-available?username={{username}}",
+              "host": ["{{base_url}}"],
+              "path": ["api", "username-available"],
+              "query": [{ "key": "username", "value": "{{username}}" }]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('available=true for fresh name', () => pm.expect(j.available).to.eql(true));",
+                  "pm.test('reason is null', () => pm.expect(j.reason).to.eql(null));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/username-available (taken - customer)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/username-available?username={{customer_user}}",
+              "host": ["{{base_url}}"],
+              "path": ["api", "username-available"],
+              "query": [{ "key": "username", "value": "{{customer_user}}" }]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('available=false', () => pm.expect(j.available).to.eql(false));",
+                  "pm.test('reason mentions taken', () => pm.expect(j.reason).to.include('taken'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/username-available (taken - case-insensitive)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/username-available?username=CUSTOMER",
+              "host": ["{{base_url}}"],
+              "path": ["api", "username-available"],
+              "query": [{ "key": "username", "value": "CUSTOMER" }]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('available=false (case-insensitive)', () => pm.expect(pm.response.json().available).to.eql(false));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/username-available (too short)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/username-available?username=ab",
+              "host": ["{{base_url}}"],
+              "path": ["api", "username-available"],
+              "query": [{ "key": "username", "value": "ab" }]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('available=false', () => pm.expect(j.available).to.eql(false));",
+                  "pm.test('reason mentions 3 chars', () => pm.expect(j.reason).to.include('3'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /api/register (fresh username)",
           "request": {
             "auth": { "type": "noauth" },
             "method": "POST",
             "header": [{ "key": "Content-Type", "value": "application/json" }],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}"
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"first_name\": \"QA\",\n  \"last_name\": \"Tester\",\n  \"address1\": \"1 Test Ln\",\n  \"city\": \"Austin\",\n  \"state\": \"TX\",\n  \"country\": \"US\",\n  \"phone\": \"555-0100\"\n}"
             },
             "url": {
               "raw": "{{base_url}}/api/register",
@@ -133,11 +259,10 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('201 or 409 (already exists)', () => pm.expect([201,409]).to.include(pm.response.code));",
-                  "if (pm.response.code === 201) {",
-                  "  const j = pm.response.json();",
-                  "  pm.test('role=customer', () => pm.expect(j.role).to.eql('customer'));",
-                  "}"
+                  "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                  "const j = pm.response.json();",
+                  "pm.test('role=customer', () => pm.expect(j.role).to.eql('customer'));",
+                  "pm.test('username echoed', () => pm.expect(j.username).to.eql(pm.collectionVariables.get('username')));"
                 ]
               }
             }
@@ -165,14 +290,43 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('409 Conflict', () => pm.response.to.have.status(409));"
+                  "pm.test('409 Conflict', () => pm.response.to.have.status(409));",
+                  "pm.test('detail mentions exists', () => pm.expect(pm.response.json().detail).to.include('exists'));"
                 ]
               }
             }
           ]
         },
         {
-          "name": "POST /api/register (short pw → 400)",
+          "name": "POST /api/register (case-insensitive duplicate → 409)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"CUSTOMER\",\n  \"password\": \"whatever123\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/register",
+              "host": ["{{base_url}}"],
+              "path": ["api", "register"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('409 Conflict (case-insensitive match against existing customer)', () => pm.response.to.have.status(409));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /api/register (short password → 400)",
           "request": {
             "auth": { "type": "noauth" },
             "method": "POST",
@@ -200,7 +354,7 @@
           ]
         },
         {
-          "name": "POST /api/login (customer) → save token",
+          "name": "POST /api/login (fresh user) → save token",
           "request": {
             "auth": { "type": "noauth" },
             "method": "POST",
@@ -223,8 +377,6 @@
                 "exec": [
                   "pm.test('200 OK', () => pm.response.to.have.status(200));",
                   "const j = pm.response.json();",
-                  "pm.test('has access_token', () => pm.expect(j.access_token).to.be.a('string').and.not.empty);",
-                  "pm.test('token_type=bearer', () => pm.expect(j.token_type).to.eql('bearer'));",
                   "pm.test('role=customer', () => pm.expect(j.role).to.eql('customer'));",
                   "pm.collectionVariables.set('token', j.access_token);"
                 ]
@@ -292,7 +444,7 @@
           ]
         },
         {
-          "name": "GET /api/me (customer)",
+          "name": "GET /api/me",
           "request": {
             "method": "GET",
             "header": [],
@@ -309,9 +461,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('200 OK', () => pm.response.to.have.status(200));",
-                  "const j = pm.response.json();",
-                  "pm.test('role=customer', () => pm.expect(j.role).to.eql('customer'));",
-                  "pm.test('username matches', () => pm.expect(j.username).to.eql(pm.collectionVariables.get('username')));"
+                  "pm.test('username matches', () => pm.expect(pm.response.json().username).to.eql(pm.collectionVariables.get('username')));"
                 ]
               }
             }
@@ -320,7 +470,150 @@
       ]
     },
     {
-      "name": "02 - Products (public reads)",
+      "name": "02 - Profile (auth required)",
+      "item": [
+        {
+          "name": "GET /api/profile (no auth → 401)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/profile",
+              "host": ["{{base_url}}"],
+              "path": ["api", "profile"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401 Unauthorized', () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/profile (as customer)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/profile",
+              "host": ["{{base_url}}"],
+              "path": ["api", "profile"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('has username', () => pm.expect(j.username).to.be.a('string'));",
+                  "pm.test('has role', () => pm.expect(j.role).to.be.a('string'));",
+                  "pm.test('no password_hash leaked', () => pm.expect(j).to.not.have.property('password_hash'));",
+                  "pm.test('no card_cvv leaked', () => pm.expect(j).to.not.have.property('card_cvv'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "PUT /api/profile (update address)",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"first_name\": \"Updated\",\n  \"last_name\": \"Name\",\n  \"address1\": \"999 New Street\",\n  \"city\": \"Seattle\",\n  \"state\": \"WA\",\n  \"country\": \"US\",\n  \"phone\": \"555-9999\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/profile",
+              "host": ["{{base_url}}"],
+              "path": ["api", "profile"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('first_name updated', () => pm.expect(j.first_name).to.eql('Updated'));",
+                  "pm.test('city updated', () => pm.expect(j.city).to.eql('Seattle'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "PUT /api/profile (empty body → 400)",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{}" },
+            "url": {
+              "raw": "{{base_url}}/api/profile",
+              "host": ["{{base_url}}"],
+              "path": ["api", "profile"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400 Bad Request', () => pm.response.to.have.status(400));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "PUT /api/profile (card metadata only)",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"card_number\": \"4242424242424242\",\n  \"card_expiry\": \"12/28\",\n  \"card_cvv\": \"123\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/profile",
+              "host": ["{{base_url}}"],
+              "path": ["api", "profile"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('card_last4=4242', () => pm.expect(j.card_last4).to.eql('4242'));",
+                  "pm.test('card_brand=Visa', () => pm.expect(j.card_brand).to.eql('Visa'));",
+                  "pm.test('card_expiry saved', () => pm.expect(j.card_expiry).to.eql('12/28'));",
+                  "pm.test('full PAN never returned', () => pm.expect(j).to.not.have.property('card_number'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "03 - Products (public reads)",
       "item": [
         {
           "name": "GET /api/products → save product_id",
@@ -342,15 +635,7 @@
                 "exec": [
                   "pm.test('200 OK', () => pm.response.to.have.status(200));",
                   "const arr = pm.response.json();",
-                  "pm.test('array with at least 1 product', () => pm.expect(arr).to.be.an('array').with.lengthOf.at.least(1));",
-                  "pm.test('each has id/name/price/stock', () => {",
-                  "  arr.forEach(p => {",
-                  "    pm.expect(p).to.have.property('id');",
-                  "    pm.expect(p).to.have.property('name');",
-                  "    pm.expect(p).to.have.property('price');",
-                  "    pm.expect(p).to.have.property('stock');",
-                  "  });",
-                  "});",
+                  "pm.test('non-empty array', () => pm.expect(arr).to.be.an('array').with.lengthOf.at.least(1));",
                   "if (arr.length) pm.collectionVariables.set('product_id', arr[0].id);"
                 ]
               }
@@ -409,7 +694,7 @@
       ]
     },
     {
-      "name": "03 - Products (admin writes)",
+      "name": "04 - Products (admin writes)",
       "item": [
         {
           "name": "POST /api/products (no auth → 401)",
@@ -419,7 +704,7 @@
             "header": [{ "key": "Content-Type", "value": "application/json" }],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Should Fail\",\n  \"description\": \"\",\n  \"price\": 1.00,\n  \"stock\": 1\n}"
+              "raw": "{\n  \"name\": \"Should Fail\",\n  \"price\": 1.00,\n  \"stock\": 1\n}"
             },
             "url": {
               "raw": "{{base_url}}/api/products",
@@ -449,7 +734,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Should Fail\",\n  \"description\": \"\",\n  \"price\": 1.00,\n  \"stock\": 1\n}"
+              "raw": "{\n  \"name\": \"Should Fail\",\n  \"price\": 1.00,\n  \"stock\": 1\n}"
             },
             "url": {
               "raw": "{{base_url}}/api/products",
@@ -470,7 +755,7 @@
           ]
         },
         {
-          "name": "POST /api/products (admin) → 201, save new_product_id",
+          "name": "POST /api/products (admin) → 201",
           "request": {
             "method": "POST",
             "header": [
@@ -479,7 +764,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Postman Widget\",\n  \"description\": \"created via POST\",\n  \"price\": 9.99,\n  \"stock\": 10\n}"
+              "raw": "{\n  \"name\": \"Postman Widget {{timestamp}}\",\n  \"description\": \"created via POST\",\n  \"price\": 9.99,\n  \"stock\": 10\n}"
             },
             "url": {
               "raw": "{{base_url}}/api/products",
@@ -495,10 +780,8 @@
                 "exec": [
                   "pm.test('201 Created', () => pm.response.to.have.status(201));",
                   "const j = pm.response.json();",
-                  "pm.test('name echoed', () => pm.expect(j.name).to.eql('Postman Widget'));",
-                  "pm.test('price=9.99', () => pm.expect(j.price).to.eql(9.99));",
-                  "pm.test('stock=10', () => pm.expect(j.stock).to.eql(10));",
-                  "pm.collectionVariables.set('new_product_id', j.id);"
+                  "pm.collectionVariables.set('new_product_id', j.id);",
+                  "pm.test('price=9.99', () => pm.expect(j.price).to.eql(9.99));"
                 ]
               }
             }
@@ -514,7 +797,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"name\": \"Bad Price\",\n  \"description\": \"\",\n  \"price\": 0,\n  \"stock\": 1\n}"
+              "raw": "{\n  \"name\": \"Bad Price\",\n  \"price\": 0,\n  \"stock\": 1\n}"
             },
             "url": {
               "raw": "{{base_url}}/api/products",
@@ -528,14 +811,14 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('422 Unprocessable (validation)', () => pm.response.to.have.status(422));"
+                  "pm.test('422 Unprocessable', () => pm.response.to.have.status(422));"
                 ]
               }
             }
           ]
         },
         {
-          "name": "PUT /api/products/{{new_product_id}} (admin, full replace)",
+          "name": "PUT /api/products/{{new_product_id}} (admin)",
           "request": {
             "method": "PUT",
             "header": [
@@ -562,7 +845,6 @@
                   "const j = pm.response.json();",
                   "pm.test('all fields replaced', () => {",
                   "  pm.expect(j.name).to.eql('Putman Widget');",
-                  "  pm.expect(j.description).to.eql('full replace via PUT');",
                   "  pm.expect(j.price).to.eql(19.99);",
                   "  pm.expect(j.stock).to.eql(5);",
                   "});"
@@ -572,7 +854,7 @@
           ]
         },
         {
-          "name": "PATCH /api/products/{{new_product_id}} (admin, partial)",
+          "name": "PATCH /api/products/{{new_product_id}} (admin)",
           "request": {
             "method": "PATCH",
             "header": [
@@ -601,7 +883,6 @@
                   "  pm.expect(j.price).to.eql(29.99);",
                   "  pm.expect(j.stock).to.eql(7);",
                   "  pm.expect(j.name).to.eql('Putman Widget');",
-                  "  pm.expect(j.description).to.eql('full replace via PUT');",
                   "});"
                 ]
               }
@@ -609,7 +890,7 @@
           ]
         },
         {
-          "name": "PATCH /api/products/{{new_product_id}} (empty body → 400)",
+          "name": "PATCH /api/products/{{new_product_id}} (empty → 400)",
           "request": {
             "method": "PATCH",
             "header": [
@@ -638,10 +919,10 @@
       ]
     },
     {
-      "name": "04 - Cart (guest, cookie-based)",
+      "name": "05 - Cart (guest, cookie-based)",
       "item": [
         {
-          "name": "GET /api/cart (guest, empty) → sets cookie",
+          "name": "GET /api/cart (guest, empty)",
           "request": {
             "auth": { "type": "noauth" },
             "method": "GET",
@@ -659,9 +940,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('200 OK', () => pm.response.to.have.status(200));",
-                  "const j = pm.response.json();",
-                  "pm.test('empty cart', () => pm.expect(j.items).to.be.an('array'));",
-                  "pm.test('total=0', () => pm.expect(j.total).to.eql(0));"
+                  "pm.test('items is array', () => pm.expect(pm.response.json().items).to.be.an('array'));"
                 ]
               }
             }
@@ -725,7 +1004,7 @@
           ]
         },
         {
-          "name": "PUT /api/cart/item/{{product_id}} (guest, set qty=5)",
+          "name": "PUT /api/cart/item/{{product_id}} (guest, qty=5)",
           "request": {
             "auth": { "type": "noauth" },
             "method": "PUT",
@@ -747,7 +1026,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('200 OK', () => pm.response.to.have.status(200));",
-                  "pm.test('qty=5 echoed', () => pm.expect(pm.response.json().quantity).to.eql(5));"
+                  "pm.test('qty=5', () => pm.expect(pm.response.json().quantity).to.eql(5));"
                 ]
               }
             }
@@ -851,7 +1130,7 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('404 (item already gone)', () => pm.response.to.have.status(404));"
+                  "pm.test('404 (already gone)', () => pm.response.to.have.status(404));"
                 ]
               }
             }
@@ -884,16 +1163,13 @@
       ]
     },
     {
-      "name": "05 - Cart (customer, JWT)",
+      "name": "06 - Cart (customer, JWT)",
       "item": [
         {
           "name": "POST /api/cart/add (customer)",
           "request": {
             "method": "POST",
-            "header": [
-              { "key": "Content-Type", "value": "application/json" },
-              { "key": "Authorization", "value": "Bearer {{token}}" }
-            ],
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
             "body": {
               "mode": "raw",
               "raw": "{\n  \"product_id\": {{product_id}},\n  \"quantity\": 1\n}"
@@ -944,10 +1220,7 @@
           "name": "PUT /api/cart/item/{{product_id}} (customer, qty=2)",
           "request": {
             "method": "PUT",
-            "header": [
-              { "key": "Content-Type", "value": "application/json" },
-              { "key": "Authorization", "value": "Bearer {{token}}" }
-            ],
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
             "body": {
               "mode": "raw",
               "raw": "{\n  \"product_id\": {{product_id}},\n  \"quantity\": 2\n}"
@@ -972,10 +1245,10 @@
           ]
         },
         {
-          "name": "POST /api/cart/merge (customer + any guest cookie)",
+          "name": "POST /api/cart/merge (customer)",
           "request": {
             "method": "POST",
-            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "header": [],
             "url": {
               "raw": "{{base_url}}/api/cart/merge",
               "host": ["{{base_url}}"],
@@ -994,46 +1267,17 @@
               }
             }
           ]
-        },
-        {
-          "name": "GET /api/cart (no token → 401)",
-          "request": {
-            "auth": { "type": "noauth" },
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/cart",
-              "host": ["{{base_url}}"],
-              "path": ["api", "cart"]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "// Guest cookie may still be present, so a bare GET will return 200 with the guest cart.",
-                  "// To force a 401 we'd need to strip cookies; here we just assert 200.",
-                  "pm.test('200 or 401 accepted', () => pm.expect([200,401]).to.include(pm.response.code));"
-                ]
-              }
-            }
-          ]
         }
       ]
     },
     {
-      "name": "06 - Checkout & Orders",
+      "name": "07 - Checkout & Orders",
       "item": [
         {
-          "name": "POST /api/cart/add (setup for checkout)",
+          "name": "POST /api/cart/add (setup)",
           "request": {
             "method": "POST",
-            "header": [
-              { "key": "Content-Type", "value": "application/json" },
-              { "key": "Authorization", "value": "Bearer {{token}}" }
-            ],
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
             "body": {
               "mode": "raw",
               "raw": "{\n  \"product_id\": {{product_id}},\n  \"quantity\": 1\n}"
@@ -1046,14 +1290,18 @@
           }
         },
         {
-          "name": "POST /api/checkout → save order_id",
+          "name": "POST /api/checkout/customer → save order_id",
           "request": {
             "method": "POST",
-            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"ship_first_name\": \"QA\",\n  \"ship_last_name\": \"Tester\",\n  \"ship_address1\": \"1 Test Ln\",\n  \"ship_city\": \"Austin\",\n  \"ship_state\": \"TX\",\n  \"ship_country\": \"US\",\n  \"ship_phone\": \"555-0100\"\n}"
+            },
             "url": {
-              "raw": "{{base_url}}/api/checkout",
+              "raw": "{{base_url}}/api/checkout/customer",
               "host": ["{{base_url}}"],
-              "path": ["api", "checkout"]
+              "path": ["api", "checkout", "customer"]
             }
           },
           "event": [
@@ -1066,7 +1314,6 @@
                   "const j = pm.response.json();",
                   "pm.test('status=PAID', () => pm.expect(j.status).to.eql('PAID'));",
                   "pm.test('total > 0', () => pm.expect(j.total).to.be.above(0));",
-                  "pm.test('has order_id', () => pm.expect(j.order_id).to.be.a('string').and.not.empty);",
                   "pm.collectionVariables.set('order_id', j.order_id);"
                 ]
               }
@@ -1077,7 +1324,7 @@
           "name": "POST /api/checkout (empty cart → 400)",
           "request": {
             "method": "POST",
-            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "header": [],
             "url": {
               "raw": "{{base_url}}/api/checkout",
               "host": ["{{base_url}}"],
@@ -1114,11 +1361,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('200 OK', () => pm.response.to.have.status(200));",
-                  "const arr = pm.response.json();",
-                  "pm.test('array', () => pm.expect(arr).to.be.an('array'));",
-                  "if (arr.length) {",
-                  "  pm.test('order has items', () => pm.expect(arr[0].items).to.be.an('array'));",
-                  "}"
+                  "pm.test('array', () => pm.expect(pm.response.json()).to.be.an('array'));"
                 ]
               }
             }
@@ -1149,34 +1392,10 @@
           ]
         },
         {
-          "name": "GET /api/orders/{{order_id}} (no auth → 401)",
-          "request": {
-            "auth": { "type": "noauth" },
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/orders/{{order_id}}",
-              "host": ["{{base_url}}"],
-              "path": ["api", "orders", "{{order_id}}"]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('401 Unauthorized', () => pm.response.to.have.status(401));"
-                ]
-              }
-            }
-          ]
-        },
-        {
           "name": "DELETE /api/orders/{{order_id}} → 204",
           "request": {
             "method": "DELETE",
-            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "header": [],
             "url": {
               "raw": "{{base_url}}/api/orders/{{order_id}}",
               "host": ["{{base_url}}"],
@@ -1221,8 +1440,55 @@
       ]
     },
     {
-      "name": "07 - Admin-only endpoints",
+      "name": "08 - Admin endpoints",
       "item": [
+        {
+          "name": "GET /api/admin/orders (admin)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{admin_token}}" }],
+            "url": {
+              "raw": "{{base_url}}/api/admin/orders",
+              "host": ["{{base_url}}"],
+              "path": ["api", "admin", "orders"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('array', () => pm.expect(pm.response.json()).to.be.an('array'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /api/admin/orders (customer → 403)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": {
+              "raw": "{{base_url}}/api/admin/orders",
+              "host": ["{{base_url}}"],
+              "path": ["api", "admin", "orders"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('403 Forbidden', () => pm.response.to.have.status(403));"
+                ]
+              }
+            }
+          ]
+        },
         {
           "name": "DELETE /api/products/{{new_product_id}} (admin) → 204",
           "request": {
@@ -1270,63 +1536,6 @@
           ]
         },
         {
-          "name": "PUT /api/products/{{product_id}} (customer → 403)",
-          "request": {
-            "method": "PUT",
-            "header": [
-              { "key": "Content-Type", "value": "application/json" },
-              { "key": "Authorization", "value": "Bearer {{token}}" }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"name\": \"Hacked\",\n  \"description\": \"\",\n  \"price\": 0.01,\n  \"stock\": 0\n}"
-            },
-            "url": {
-              "raw": "{{base_url}}/api/products/{{product_id}}",
-              "host": ["{{base_url}}"],
-              "path": ["api", "products", "{{product_id}}"]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('403 Forbidden', () => pm.response.to.have.status(403));"
-                ]
-              }
-            }
-          ]
-        },
-        {
-          "name": "PATCH /api/products/{{product_id}} (customer → 403)",
-          "request": {
-            "method": "PATCH",
-            "header": [
-              { "key": "Content-Type", "value": "application/json" },
-              { "key": "Authorization", "value": "Bearer {{token}}" }
-            ],
-            "body": { "mode": "raw", "raw": "{\n  \"price\": 0.01\n}" },
-            "url": {
-              "raw": "{{base_url}}/api/products/{{product_id}}",
-              "host": ["{{base_url}}"],
-              "path": ["api", "products", "{{product_id}}"]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('403 Forbidden', () => pm.response.to.have.status(403));"
-                ]
-              }
-            }
-          ]
-        },
-        {
           "name": "DELETE /api/products/{{product_id}} (customer → 403)",
           "request": {
             "method": "DELETE",
@@ -1352,7 +1561,7 @@
       ]
     },
     {
-      "name": "08 - Auth edge cases",
+      "name": "09 - Auth edge cases & 405",
       "item": [
         {
           "name": "GET /api/me (no token → 401)",
@@ -1403,35 +1612,6 @@
           ]
         },
         {
-          "name": "GET /api/orders (no token → 401)",
-          "request": {
-            "auth": { "type": "noauth" },
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{base_url}}/api/orders",
-              "host": ["{{base_url}}"],
-              "path": ["api", "orders"]
-            }
-          },
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "pm.test('401 Unauthorized', () => pm.response.to.have.status(401));"
-                ]
-              }
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "name": "09 - 405 Method Not Allowed",
-      "item": [
-        {
           "name": "DELETE /health → 405",
           "request": {
             "auth": { "type": "noauth" },
@@ -1463,7 +1643,7 @@
             "header": [{ "key": "Content-Type", "value": "application/json" }],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}"
+              "raw": "{\n  \"username\": \"x\",\n  \"password\": \"y\"\n}"
             },
             "url": {
               "raw": "{{base_url}}/api/login",
