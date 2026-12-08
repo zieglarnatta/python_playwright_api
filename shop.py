@@ -705,6 +705,12 @@ def get_product(product_id: int, db: DatabaseConnection = Depends(get_db)):
         raise HTTPException(404, "Product not found")
     return db.row_to_dict(row)
 
+@app.head("/api/products/{product_id}", include_in_schema=False)
+def head_product(product_id: int, db: DatabaseConnection = Depends(get_db)):
+    row = db.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Product not found")
+    return Response(status_code=200)
 
 @app.post("/api/products", status_code=201)
 def create_product(
@@ -1049,7 +1055,7 @@ def delete_order(
 # ---------- MCP (optional) ----------
 if _MCP_AVAILABLE:
     mcp = FastApiMCP(app)
-    mcp.mount()
+    mcp.mount_http(mount_path="/mcp", title="Shop MCP", description="Admin interface for Shop Test Lab")
 
 
 # ============================================================================
