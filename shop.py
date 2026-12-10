@@ -45,6 +45,7 @@ try:
     from fastapi_mcp import FastApiMCP
     _MCP_AVAILABLE = True
 except Exception:
+    print(f"[mcp] fastapi_mcp import failed: {e!r}")
     _MCP_AVAILABLE = False
 
 try:
@@ -1055,7 +1056,7 @@ def delete_order(
 # ---------- MCP (optional) ----------
 if _MCP_AVAILABLE:
     mcp = FastApiMCP(app)
-    mcp.mount_http(mount_path="/mcp", title="Shop MCP", description="Admin interface for Shop Test Lab")
+    mcp.mount_http(mount_path="/mcp")
 
 
 # ============================================================================
